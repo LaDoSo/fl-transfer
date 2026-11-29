@@ -1,7 +1,6 @@
-"""Play a sample through Windows' default sound output, so a card can be heard before it is sent.
+"""Play a sample through the system's default sound output before it is sent.
 
-Standard library only.  WAV files (PCM 8/16/24/32 bit, float 32/64 bit) are decoded here and played
-with waveOut; any other file (mp3 and whatever Windows itself can decode) is handed to MCI.
+WAV files (PCM 8/16/24/32 bit, float 32/64 bit) are decoded here. Other formats use the system decoder.
 
     player = Player()
     player.start(path)          # returns at once; the file is read on a worker thread
@@ -271,19 +270,77 @@ class _Mci:
 
 
 def _open_wave(pcm: Pcm):
+    if sys.platform == "darwin":
+        return _MacAudio.from_pcm(pcm)
     if sys.platform != "win32":
-        raise AuditionError("试听只在 Windows 上可用")
+        raise AuditionError("试听支持 Windows 和 macOS")
     return _WaveOut(pcm)
 
 
 def _open_file(path, at: float = 0.0):
+    if sys.platform == "darwin":
+        return _MacAudio.from_file(path, at)
     if sys.platform != "win32":
-        raise AuditionError("试听只在 Windows 上可用")
+        raise AuditionError("试听支持 Windows 和 macOS")
     try:
         return _Mci(path, at)
     except AuditionError as exc:
         kind = str(path).rsplit(".", 1)[-1].lower() if "." in str(path) else "这种"
         raise AuditionError(f"{kind} 文件试听不了：Windows 自带的播放器不支持（{exc}）") from None
+
+
+class _MacAudio:
+    """An AVAudioPlayer with a position measured against the entire source file."""
+
+    def __init__(self, player, error, *, at: float = 0.0, start: float = 0.0, seconds=None):
+        if player is None:
+            detail = error.localizedDescription() if error else "未知音频格式"
+            raise AuditionError(f"macOS 无法播放这个采样：{detail}")
+        duration = player.duration()
+        if duration <= 0:
+            raise AuditionError("这个采样是空的")
+        self.player = player
+        self.start = start
+        self.seconds = seconds if seconds is not None else duration
+        seek = min(at * duration, max(0, duration - 0.001))
+        self.end = seek + LIMIT_SECONDS
+        self.cut = self.end < duration
+        player.setCurrentTime_(seek)
+        if not player.play():
+            raise AuditionError("macOS 无法启动采样试听")
+
+    @classmethod
+    def from_pcm(cls, pcm: Pcm):
+        import io
+        import wave
+        from AVFoundation import AVAudioPlayer
+        from Foundation import NSData
+
+        wav = io.BytesIO()
+        with wave.open(wav, "wb") as out:
+            out.setparams((pcm.channels, 2, pcm.rate, 0, "NONE", "not compressed"))
+            out.writeframes(pcm.data)
+        data = wav.getvalue()
+        player, error = AVAudioPlayer.alloc().initWithData_error_(NSData.dataWithBytes_length_(data, len(data)), None)
+        return cls(player, error, start=pcm.start, seconds=pcm.seconds)
+
+    @classmethod
+    def from_file(cls, path, at: float):
+        from AVFoundation import AVAudioPlayer
+        from Foundation import NSURL
+
+        player, error = AVAudioPlayer.alloc().initWithContentsOfURL_error_(
+            NSURL.fileURLWithPath_(os.path.abspath(path)), None)
+        return cls(player, error, at=at)
+
+    def position(self) -> float:
+        return self.start + self.player.currentTime()
+
+    def done(self) -> bool:
+        return not self.player.isPlaying() or self.player.currentTime() >= self.end
+
+    def close(self) -> None:
+        self.player.stop()
 
 
 # ---- what the window uses -----------------------------------------------------------------------
@@ -354,7 +411,7 @@ class Player:
                 raise AuditionError(f"读不了这个文件：{result}")
             if result is None:
                 self._out = self._open_file(self.path, self._at) if self._at else self._open_file(self.path)
-                self.cut = False
+                self.cut = getattr(self._out, "cut", False)
             elif not result.data:
                 raise AuditionError("这个采样是空的")
             else:

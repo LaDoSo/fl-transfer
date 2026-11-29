@@ -9,8 +9,8 @@ Both files use the project container with a different header format word:
 16 for a score, 32 for a channel preset.  Their event lists, as written by
 FL (checked against the factory library, see docs/FORMAT.md):
 
-  score   199 159 [169] 28 [172 192] 37  65 <0>  224 <notes, channel field 0>
-  preset  199 159 [169] 28 [172 192] 37  <one channel block starting at 64>
+  score   199 159 [169] 28 [extended version banner] 37  65 <0>  224 <notes, channel field 0>
+  preset  199 159 [169] 28 [extended version banner] 37  <one channel block starting at 64>
 
 A preset may also carry patterns for the channels it brings (pattern_preset below).  FL then
 adds the channels and the patterns in one go, which is how a pattern reaches a running FL
@@ -19,28 +19,32 @@ new channels will get in the receiving project, so that project's channel count 
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import struct
+import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from . import flp
 from .flp import Event, Project
-from .transfer import AUDIO_CLIP, Layout, PLUGIN, SAMPLER, TransferError
+from .transfer import (AUDIO_CLIP, LAYER, Layout, PLUGIN, SAMPLER, TransferError, check_pattern_range,
+                       copy_channel_block, empty_sampler_channel, pattern_channel_order, remap_notes)
 
 FORMAT_SCORE = 16
 FORMAT_PRESET = 32
-_PREAMBLE = (flp.FL_VERSION, 159, 169, 28, flp.QUIRK_172, flp.CH_NAME_OLD, 37)
+_PREAMBLE = (flp.FL_VERSION, 159, 169, 28, flp.FL_VERSION_BANNER, flp.CH_NAME_OLD, 37)
 
 
 def _preamble(p: Project) -> list[Event]:
     """The leading version/build events of the project, as FL repeats them in preset files."""
     out = []
     for e in p.events:
-        if e.id not in _PREAMBLE:
+        if e.id in _PREAMBLE:
+            out.append(Event(e.id, e.data))
+        elif e.id <= 0xff:
             break
-        out.append(Event(e.id, e.data))
     if not out or out[0].id != flp.FL_VERSION:
         raise TransferError("project does not start with a version event")
     return out
@@ -48,7 +52,7 @@ def _preamble(p: Project) -> list[Event]:
 
 def score(p: Project, pattern: int, channel: int) -> bytes:
     """The notes one channel plays in one pattern, as an .fsc file."""
-    lay = Layout.of(p)
+    lay = Layout.of(p, for_source=True)
     if pattern not in lay.notes:
         raise TransferError(f"pattern #{pattern} has no notes")
     a, b = lay.notes[pattern]
@@ -73,7 +77,7 @@ def channel_preset(p: Project, iid: int, sample_path=None) -> bytes:
     sample_path replaces the stored sample location; used when the project came from another
     computer and the file was found next to the project instead.
     """
-    lay = Layout.of(p)
+    lay = Layout.of(p, for_source=True)
     hit = [c for c in lay.channels if c[0] == iid]
     if not hit:
         raise TransferError(f"no channel #{iid}")
@@ -81,7 +85,7 @@ def channel_preset(p: Project, iid: int, sample_path=None) -> bytes:
     kind = next((e.value for e in p.events[a:b] if e.id == flp.CH_TYPE), None)
     if kind not in (SAMPLER, AUDIO_CLIP, PLUGIN):
         raise TransferError(f"channel #{iid} is a {flp.CH_TYPES.get(kind, kind)} channel, which cannot be exported")
-    block = [Event(e.id, e.data) for e in p.events[a:b]]
+    block = copy_channel_block(p.events[a:b])
     if sample_path:                      # the stored path is dead, the file was found somewhere else
         for e in block:
             if e.id == flp.SAMPLE_PATH:
@@ -90,110 +94,140 @@ def channel_preset(p: Project, iid: int, sample_path=None) -> bytes:
 
 
 def pattern_preset(p: Project, patterns: list[int], first_channel: int, first_pattern: int,
-                   ppq: int | None = None, samples: dict | None = None) -> tuple[bytes, list[int]]:
+                   ppq: int | None = None, samples: dict | None = None, *,
+                   midi_only: bool = False) -> tuple[bytes, list[int]]:
     """Patterns together with every channel they play, as one .fst file.
 
     first_channel is the number of channels the receiving project has now (the first new channel
     gets that position), first_pattern the first free pattern number there, ppq its resolution.
     samples maps a channel to the place its sample was found when the stored path is dead.
+    Layers bring their linked child channels. midi_only creates one empty sampler per note channel.
     Returns the file and the source channels it carries, in the order FL will add them.
     """
-    lay = Layout.of(p)
+    lay = Layout.of(p, for_source=True)
     info = p.patterns()
     for num in patterns:
         if num not in lay.notes or not info[num]["notes"] or info[num]["legacy"]:
             raise TransferError(f"pattern #{num} has no notes")
-    used = sorted({c for num in patterns for c in info[num]["channels"]})
+    channel_info = {c["iid"]: c for c in p.channels()}
+    used = pattern_channel_order(channel_info, (c for num in patterns for c in info[num]["channels"]),
+                                 midi_only=midi_only)
+    if not used:
+        raise TransferError("没有选中带音符的 Pattern。")
+    check_pattern_range(first_pattern, len(patterns))
+    if not 0 <= first_channel <= 0xffff - len(used):
+        raise TransferError("目标工程没有足够的通道编号可用。")
     blocks = {c[0]: (c[1], c[2]) for c in lay.channels}
+    place = {iid: first_channel + k for k, iid in enumerate(used)}
     events = _preamble(p)
     for iid in used:
         if iid not in blocks:
-            raise TransferError(f"pattern refers to channel #{iid}, which does not exist")
+            raise TransferError(f"无法定位 Pattern 使用的通道 #{iid}。")
+        if midi_only:
+            events += empty_sampler_channel(iid, channel_info[iid], unicode=p.unicode)
+            continue
         a, b = blocks[iid]
-        kind = next((e.value for e in p.events[a:b] if e.id == flp.CH_TYPE), None)
-        if kind not in (SAMPLER, AUDIO_CLIP, PLUGIN):
-            raise TransferError(f"channel #{iid} is a {flp.CH_TYPES.get(kind, kind)} channel, which cannot be exported")
-        block = [Event(e.id, e.data) for e in p.events[a:b]]
+        layer_links = place if channel_info[iid]["type"] == LAYER else None
+        block = copy_channel_block(p.events[a:b], layer_links=layer_links)
         if samples and samples.get(iid):
             for e in block:
                 if e.id == flp.SAMPLE_PATH:
                     e.data = (str(samples[iid]) + "\0").encode("utf-16-le" if p.unicode else "latin-1", "replace")
         events += block
-    place = {iid: first_channel + k for k, iid in enumerate(used)}
-    scale = (ppq or p.ppq) / p.ppq
+    target_ppq = p.ppq if ppq is None else ppq
     for k, num in enumerate(patterns):
         number = struct.pack("<H", first_pattern + k)
         a, b = lay.notes[num]
         raw = bytearray()
         for e in p.events[a:b]:
-            if e.id != flp.PAT_NOTES:
-                continue
-            for off in range(0, len(e.data), flp.NOTE_SIZE):
-                note = bytearray(e.data[off:off + flp.NOTE_SIZE])
-                pos, _flags, chan, length = struct.unpack_from("<IHHI", note, 0)
-                struct.pack_into("<H", note, 6, place[chan])
-                if scale != 1:
-                    struct.pack_into("<I", note, 0, round(pos * scale))
-                    struct.pack_into("<I", note, 8, round(length * scale))
-                raw += note
+            if e.id == flp.PAT_NOTES:
+                raw += remap_notes(e.data, place, p.ppq, target_ppq)
         events += [Event(flp.PAT_NEW, number), Event(flp.PAT_NOTES, bytes(raw))]
         if num in lay.meta:                                  # name, colour
             a, b = lay.meta[num]
-            events += [Event(e.id, number if e.id == flp.PAT_NEW else e.data) for e in p.events[a:b]]
-    return Project(FORMAT_PRESET, 1, ppq or p.ppq, events).dump(), used
+            events += [
+                Event(e.id, number if e.id == flp.PAT_NEW else e.data)
+                for e in p.events[a:b]
+                if not midi_only or e.id in (flp.PAT_NEW, flp.PAT_NAME, flp.PAT_COLOR)
+            ]
+    return Project(FORMAT_PRESET, 1, target_ppq, events).dump(), used
 
 
 def write_pattern_preset(p: Project, project_path, patterns: list[int], first_channel: int,
-                         first_pattern: int, ppq: int | None = None) -> tuple[Path, int]:
+                         first_pattern: int, ppq: int | None = None, *,
+                         midi_only: bool = False) -> tuple[Path, int]:
     """Write pattern_preset() to the scratch folder. Returns the file and how many channels it adds."""
     chans = {c["iid"]: c for c in p.channels()}
-    used = sorted({c for num in patterns for c in p.patterns()[num]["channels"]})
     samples = {}
-    for iid in used:
-        stored = expand_fl_path(chans[iid]["sample"]) if iid in chans else ""
-        if stored and not os.path.isfile(stored):
-            samples[iid] = sample_file(p, project_path, iid)
-    raw, used = pattern_preset(p, patterns, first_channel, first_pattern, ppq, samples)
+    if not midi_only:
+        info = p.patterns()
+        used = pattern_channel_order(chans, (c for num in patterns for c in info[num]["channels"]))
+        for iid in used:
+            samples[iid] = _preset_sample(p, project_path, iid, chans[iid]["sample"])
+    raw, used = pattern_preset(p, patterns, first_channel, first_pattern, ppq, samples, midi_only=midi_only)
     # FL names the first new channel after the file, so the file carries that channel's name
-    folder = drag_dir(project_path) / ("pattern " + "+".join(str(n) for n in patterns))[:60]
-    folder.mkdir(parents=True, exist_ok=True)
-    out = folder / f"{safe_name(chans[used[0]]['name'], f'Channel {used[0]}')}.fst"
-    out.write_bytes(raw)
-    return out, len(used)
+    name = safe_name(chans[used[0]]["name"], f"Channel {used[0]}")
+    return _write_drag_file(project_path, f"{name}.fst", raw), len(used)
 
 
 def safe_name(name: str, fallback: str) -> str:
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
-    return name[:80] or fallback
+    if hasattr(os.path, "isreserved") and os.path.isreserved(name.partition(".")[0].rstrip()):
+        name = "_" + name
+    return name[:64].rstrip(" .") or fallback
 
 
 def drag_dir(project_path) -> Path:
     """Scratch folder for files handed to FL by drag and drop."""
-    stem = safe_name(Path(project_path).stem, "project")
-    d = Path(tempfile.gettempdir()) / "FLTransfer" / stem
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    path = os.path.normcase(os.path.abspath(project_path))
+    key = hashlib.sha256(os.fsencode(path)).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / "FLTransfer" / "exports" / key
+
+
+def _write_drag_file(project_path, name: str, raw: bytes) -> Path:
+    # Keep the visible name, with separate paths for different audio settings and note offsets.
+    key = hashlib.sha256(raw).hexdigest()[:24]
+    out = drag_dir(project_path) / key / name
+    out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if out.read_bytes() == raw:
+            return out
+    except FileNotFoundError:
+        pass
+    fd, tmp = tempfile.mkstemp(dir=out.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as pending:
+            pending.write(raw)
+        os.replace(tmp, out)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return out
 
 
 def write_score(p: Project, project_path, pattern: int, channel: int) -> Path:
     pats, chans = p.patterns(), {c["iid"]: c for c in p.channels()}
     pname = safe_name(pats[pattern]["name"], f"Pattern {pattern}")
     cname = safe_name(chans[channel]["name"], f"Channel {channel}")
-    out = drag_dir(project_path) / f"{pname} - {cname}.fsc"
-    out.write_bytes(score(p, pattern, channel))
-    return out
+    return _write_drag_file(project_path, f"{pname} - {cname}.fsc", score(p, pattern, channel))
 
 
 def write_preset(p: Project, project_path, iid: int) -> Path:
     chans = {c["iid"]: c for c in p.channels()}
-    out = drag_dir(project_path) / f"{safe_name(chans[iid]['name'], f'Channel {iid}')}.fst"
-    stored = expand_fl_path(chans[iid]["sample"])
-    found = sample_file(p, project_path, iid) if stored and not os.path.isfile(stored) else None
-    out.write_bytes(channel_preset(p, iid, found))
-    return out
+    name = safe_name(chans[iid]["name"], f"Channel {iid}")
+    found = _preset_sample(p, project_path, iid, chans[iid]["sample"])
+    return _write_drag_file(project_path, f"{name}.fst", channel_preset(p, iid, found))
 
 
-def sample_file(p: Project, project_path, iid: int) -> Path | None:
+def _preset_sample(p: Project, project_path, iid: int, stored: str) -> Path | None:
+    expanded = expand_fl_path(stored)
+    if not expanded:
+        return None
+    if os.path.isabs(expanded) and os.path.isfile(expanded):
+        return Path(expanded) if sys.platform == "darwin" and "\\" in stored else None
+    return sample_file(p, project_path, iid, reject_ambiguous=True)
+
+
+def sample_file(p: Project, project_path, iid: int, *, reject_ambiguous: bool = False) -> Path | None:
     """The audio file a sampler or audio clip channel plays, if it can be found on disk.
 
     Looks at the stored path first, then for a file of the same name in the project's own folder
@@ -209,13 +243,13 @@ def sample_file(p: Project, project_path, iid: int) -> Path | None:
         path = os.path.join(home, path)
     if os.path.isfile(path):
         return Path(path)
-    return _find_nearby(home, re.split(r"[\\/]", raw)[-1])
+    return _find_nearby(home, raw, reject_ambiguous=reject_ambiguous)
 
 
-_nearby: dict[str, dict[str, str]] = {}
+_nearby: dict[str, dict[str, list[Path]]] = {}
 
 
-def _find_nearby(folder: str, name: str, limit: int = 20000) -> Path | None:
+def _find_nearby(folder: str, stored: str, limit: int = 20000, *, reject_ambiguous: bool = False) -> Path | None:
     index = _nearby.get(folder)
     if index is None:
         index = {}
@@ -223,17 +257,33 @@ def _find_nearby(folder: str, name: str, limit: int = 20000) -> Path | None:
         for root, dirs, files in os.walk(folder):
             dirs[:] = [d for d in dirs if d.lower() != "backup"]
             for f in files:
-                index.setdefault(f.lower(), os.path.join(root, f))
+                index.setdefault(f.casefold(), []).append(Path(root, f))
             seen += len(files)
             if seen > limit:
                 break
         _nearby[folder] = index
-    hit = index.get(name.lower())
-    return Path(hit) if hit and os.path.isfile(hit) else None
+    original = PureWindowsPath(stored)
+    matches = [p for p in index.get(original.name.casefold(), ()) if p.is_file()]
+    # A relocated kit often retains its last few directories, even when its drive changed.
+    for depth, parent in enumerate(reversed(original.parts[:-1]), 2):
+        if len(matches) < 2:
+            break
+        closer = [p for p in matches if len(p.parts) >= depth and p.parts[-depth].casefold() == parent.casefold()]
+        if not closer:
+            break
+        matches = closer
+    if len(matches) == 1:
+        return matches[0]
+    if matches and reject_ambiguous:
+        raise TransferError(f"找到多份同名采样 {original.name}，无法确定来源工程使用哪一份。"
+                            f"请在 FL 里重新定位采样并保存来源工程。\n{matches[0]}\n{matches[1]}")
+    return None
 
 
 def expand_fl_path(path: str, factory: str | None = None, user: str | None = None) -> str:
     """Replace FL's %FLStudioFactoryData% / %FLStudioUserData% prefixes with real folders."""
+    if sys.platform == "darwin":
+        path = path.replace("\\", "/")
     if not path.startswith("%"):
         return path
     if factory is None or user is None:
@@ -269,6 +319,9 @@ def fl_registry_paths(*names: str):
 
 
 def _fl_dirs() -> tuple[str | None, str | None]:
+    if sys.platform == "darwin":
+        from . import live, macos
+        return macos.data_roots(live.find_fl())
     install = user = None
     for name, path in fl_registry_paths("Install path", "FL Studio", "Shared data"):
         if name == "Shared data":

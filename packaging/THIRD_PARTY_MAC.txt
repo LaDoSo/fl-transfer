@@ -1,0 +1,18 @@
+FL Transfer for macOS includes these third-party components.
+
+CPython and its bundled libraries from Astral Python Build Standalone
+https://github.com/astral-sh/python-build-standalone/releases/tag/20261124
+The Python license and third-party notices are in python/lib/python3.13/LICENSE.txt.
+
+Tcl/Tk 9.0.4
+The Tcl/Tk licenses are in this folder. https://www.tcl-lang.org/software/tcltk/license.html
+
+tkinterdnd2 0.7.0 (MIT) and TkDND (BSD-style)
+https://github.com/Eliav2/tkinterdnd2
+The tkinterdnd2 license is in vendor/tkinterdnd2/LICENSE.
+TkDND 2.10.3 is shipped on Apple silicon and TkDND 2.9.5 on Intel.
+https://github.com/petasis/tkdnd
+
+PyObjC 12.2.2 (MIT)
+https://github.com/ronaldoussoren/pyobjc
+License files are included in the packages' .dist-info directories under Python site-packages.

@@ -12,13 +12,11 @@ Everything is kept as raw bytes, so parse() -> dump() is byte-identical for
 any file, including events this module knows nothing about.  .fst (channel
 preset) and .fsc (score) files use the same container.
 
-One exception to the size rule was found in files saved by FL Studio 25.2.3
-and 25.2.5: event 172 sits in the four-byte range but carries three bytes
-(01 01 00) and is followed by a text event 192.  Reading it as four bytes
-does not fail loudly: the stream drifts, usually re-synchronises a few
-hundred bytes later and still dumps byte-identically, while the header and
-the first pattern are silently misread.  sanity() exists to catch that kind
-of drift.
+FL 25.2+ can write an extended event as 0xAC followed by a little-endian
+32-bit ID.  Its top two bits select the same four payload sizes.  For example,
+AC 01 01 00 C0 encodes the variable-length ID 0xC0000101. Consuming 0xC0 as
+an ordinary event ID also reaches the next record in this example, but
+cannot handle the fixed-width extended events used in other files.
 """
 from __future__ import annotations
 
@@ -39,6 +37,7 @@ CH_INSERT = 104           # mixer insert, FL 21 and later (word)
 CH_NEW = 64
 PAT_NEW = 65
 CUR_PAT = 67
+CH_LAYER_CHILD = 94
 ARR_NEW = 99
 CH_COLOR = 128
 PAT_COLOR = 150
@@ -60,10 +59,12 @@ INSERT_FLAGS = 236
 TRACK_DATA = 238
 ARR_NAME = 241
 
-QUIRK_172 = 172        # see module docstring
-QUIRK_172_SINCE = (25, 2)
+EXTENDED_EVENT = 0xAC
+EXTENDED_EVENT_SINCE = (25, 2)
+FL_VERSION_BANNER = 0xC0000101
 
-CH_TYPES = {0: "sampler", 2: "plugin", 3: "layer", 4: "audio clip", 5: "automation"}
+LAYER = 3
+CH_TYPES = {0: "sampler", 2: "plugin", LAYER: "layer", 4: "audio clip", 5: "automation"}
 NOTE_SIZE = 24
 NOTE_STRUCT = struct.Struct("<IHHIHHBBBBBBBB")
 PATTERN_BASE = 20480
@@ -78,15 +79,21 @@ def _version_tuple(raw: bytes) -> tuple[int, ...]:
     return tuple(out)
 
 
+def _fixed_size(event_id: int) -> int | None:
+    size_class = event_id >> (30 if event_id > 0xff else 6)
+    return 1 << size_class if size_class < 3 else None
+
+
 @dataclass
 class Event:
     id: int
     data: bytes
+    offset: int | None = field(default=None, compare=False, repr=False)
 
     @property
     def value(self) -> int:
         """Integer value of a byte/word/dword event."""
-        if self.id >= 192:
+        if _fixed_size(self.id) is None:
             raise FLPError(f"event {self.id} holds data, not an integer")
         return int.from_bytes(self.data, "little")
 
@@ -108,9 +115,13 @@ class Project:
     def parse(cls, raw: bytes) -> "Project":
         if raw[:4] != b"FLhd":
             raise FLPError("not an FL Studio file: missing FLhd")
+        if len(raw) < 8:
+            raise FLPError(f"FLhd header is incomplete ({len(raw)} bytes on disk)")
         (hlen,) = struct.unpack_from("<I", raw, 4)
         if hlen != 6:
             raise FLPError(f"unexpected header length {hlen}")
+        if len(raw) < 8 + hlen + 8:
+            raise FLPError(f"FLhd or FLdt header is incomplete ({len(raw)} bytes on disk)")
         fmt, nch, ppq = struct.unpack_from("<hHH", raw, 8)
         pos = 8 + hlen
         if raw[pos:pos + 4] != b"FLdt":
@@ -119,34 +130,41 @@ class Project:
         pos += 8
         end = pos + dlen
         if end != len(raw):
-            raise FLPError(f"FLdt length {dlen} does not match file size")
+            raise FLPError(f"FLdt declares {dlen} data bytes, but the file contains {len(raw) - pos}")
         events: list[Event] = []
         version: tuple[int, ...] = ()
         while pos < end:
+            offset = pos
             eid = raw[pos]
             pos += 1
-            if (eid == QUIRK_172 and version >= QUIRK_172_SINCE
-                    and pos + 3 < end and raw[pos + 3] == CH_NAME_OLD):
-                size = 3
-            elif eid < 64:
-                size = 1
-            elif eid < 128:
-                size = 2
-            elif eid < 192:
-                size = 4
-            else:
+            if eid == EXTENDED_EVENT and version >= EXTENDED_EVENT_SINCE:
+                if end - pos < 4:
+                    raise FLPError(f"incomplete extended event ID at byte {offset} (saved with FL {'.'.join(map(str, version))})")
+                (eid,) = struct.unpack_from("<I", raw, pos)
+                pos += 4
+                if eid <= 0xff:
+                    raise FLPError(f"invalid extended event ID {eid} at byte {offset} (saved with FL {'.'.join(map(str, version))})")
+            size = _fixed_size(eid)
+            if size is None:
                 size = shift = 0
-                while True:
+                while pos < end and shift < 35:
                     b = raw[pos]
                     pos += 1
                     size |= (b & 0x7F) << shift
                     shift += 7
                     if not b & 0x80:
                         break
+                else:
+                    saved_by = ".".join(map(str, version)) or "unknown"
+                    raise FLPError(f"invalid length for event {eid} at byte {offset} (saved with FL {saved_by})")
             if pos + size > end:
-                raise FLPError(f"event {eid} runs past the end of the file")
-            events.append(Event(eid, raw[pos:pos + size]))
-            if eid == FL_VERSION:
+                saved_by = ".".join(map(str, version)) or "unknown"
+                raise FLPError(
+                    f"event {eid} runs past the end of the file at byte {offset} "
+                    f"(needs {size} bytes, {end - pos} available, saved with FL {saved_by})"
+                )
+            events.append(Event(eid, raw[pos:pos + size], offset=offset))
+            if eid == FL_VERSION and not version:
                 version = _version_tuple(events[-1].data)
             pos += size
         return cls(fmt, nch, ppq, events)
@@ -158,8 +176,12 @@ class Project:
     def dump(self) -> bytes:
         out = bytearray()
         for e in self.events:
-            out.append(e.id)
-            if e.id >= 192:  # shorter ids write their payload as is, quirks included
+            if e.id > 0xff:
+                out.append(EXTENDED_EVENT)
+                out += struct.pack("<I", e.id)
+            else:
+                out.append(e.id)
+            if _fixed_size(e.id) is None:
                 n = len(e.data)
                 while True:
                     b = n & 0x7F
@@ -188,21 +210,25 @@ class Project:
     def sanity(self) -> list[str]:
         """Cheap structural checks; an empty list means nothing looks wrong."""
         problems = []
+        if self.format == 0 and not self.ppq:
+            problems.append("工程头里的时间精度（PPQ）为零。")
         if not self.events or self.events[0].id != FL_VERSION:
             problems.append("first event is not the FL version")
-        fixed = {QUIRK_172: (3, 4)}
+        version = self.version
+        legacy_notes = version.startswith(("1.", "2.", "3."))
         for i, e in enumerate(self.events):
-            if e.id < 192:
-                want = fixed.get(e.id, (1 if e.id < 64 else 2 if e.id < 128 else 4,))
-                if len(e.data) not in want:
-                    problems.append(f"event #{i} id {e.id} has {len(e.data)} payload bytes")
-            elif e.id == PAT_NOTES and len(e.data) % NOTE_SIZE and self.version[:2] not in ("1.", "2.", "3."):
-                problems.append(f"event #{i}: note block of {len(e.data)} bytes")
-        heads = [e.id for e in self.events[:12]]
-        if _version_tuple(self.version.encode()) >= (25, 2, 3) and QUIRK_172 not in heads:
-            problems.append("FL 25.2.3+ file without event 172 in the header area")
-        if sum(e.id == CH_ENABLED for e in self.events[:40]) > 3:
-            problems.append("many channel events in the header area: stream drift?")
+            size = _fixed_size(e.id)
+            if size is not None and len(e.data) != size:
+                problems.append(f"event #{i} id {e.id} has {len(e.data)} payload bytes, expected {size}")
+            if e.id == PAT_NOTES and len(e.data) % NOTE_SIZE and not legacy_notes:
+                location = f"，文件偏移 {e.offset}" if e.offset is not None else ""
+                problems.append(f"音符块长度异常（FL {version or '未知'}，记录 #{i}，ID {PAT_NOTES}{location}）。"
+                                f"读到 {len(e.data)} 字节，预期为 {NOTE_SIZE} 的倍数。")
+        # A short preamble can put several real channel blocks in the first 40 events.
+        head = self.events[:40]
+        first_channel = next((i for i, e in enumerate(head) if e.id == CH_NEW), len(head))
+        if sum(e.id == CH_ENABLED for e in head[:first_channel]) > 3:
+            problems.append(f"many channel events before the first channel: stream drift? (saved with FL {self.version})")
         return problems
 
     def channels(self) -> list[dict]:
@@ -213,17 +239,19 @@ class Project:
         for i, e in enumerate(self.events):
             if e.id == CH_NEW:
                 cur = {"iid": e.value, "start": i, "end": i + 1, "type": None,
-                       "name": "", "internal": "", "sample": "", "insert": None, "color": None}
+                       "name": "", "internal": "", "sample": "", "insert": None, "color": None, "children": []}
                 out.append(cur)
                 continue
             if cur is None:
                 continue
-            if e.id in (ARR_NEW, INSERT_FLAGS, PAT_NEW, CUR_PAT):
+            if e.id in (ARR_NEW, PLAYLIST, TRACK_DATA, INSERT_FLAGS, PAT_NEW, CUR_PAT):
                 cur = None
                 continue
             cur["end"] = i + 1
             if e.id == CH_TYPE:
                 cur["type"] = e.value
+            elif e.id == CH_LAYER_CHILD and cur["type"] == LAYER:
+                cur["children"].append(e.value)
             elif e.id == CH_COLOR:
                 cur["color"] = tuple(e.data[:3])        # red, green, blue
             elif e.id in (CH_ROUTED_TO, CH_INSERT):
@@ -246,7 +274,7 @@ class Project:
                 cur = out.setdefault(e.value, {"name": "", "notes": 0, "channels": set(),
                                                "length": 0, "ctrl_bytes": 0, "legacy": False,
                                                "color": None})
-            elif e.id in (CH_NEW, ARR_NEW, INSERT_FLAGS):
+            elif e.id in (CH_NEW, ARR_NEW, PLAYLIST, TRACK_DATA, INSERT_FLAGS):
                 cur = None
             elif cur is None:
                 continue

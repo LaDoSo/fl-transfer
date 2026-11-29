@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import export, flp
 from .flp import Project
-from .transfer import AUDIO_CLIP, PLUGIN, SAMPLER, Transfer, TransferError, default_output
+from .transfer import (AUDIO_CLIP, PLUGIN, SAMPLER, Layout, Transfer, TransferError, default_output,
+                       pattern_channel_order)
 
 KIND_LABEL = {SAMPLER: "采样", AUDIO_CLIP: "音频片段", PLUGIN: "插件", 3: "Layer", 5: "自动化"}
 PRESET, SAMPLE = "preset", "sample"
@@ -48,19 +50,28 @@ class Source:
         self.load()
 
     def load(self) -> None:
-        self.mtime = os.path.getmtime(self.path)
-        export._nearby.clear()
+        stat = os.stat(self.path)
+        stamp = (stat.st_mtime_ns, stat.st_size)
         project = Project.load(self.path)
+        after = os.stat(self.path)
+        if stamp != (after.st_mtime_ns, after.st_size):
+            raise TransferError("来源工程还在保存，稍后再刷新。")
+        if project.format != 0:
+            raise TransferError("请选择完整的 FL Studio 工程（.flp）。")
         problems = project.sanity()
         if problems:
             raise TransferError(f"工程结构检查未通过：{problems[0]}")
-        self.project = project
-        self.channels = {c["iid"]: c for c in project.channels()}
-        self.patterns = project.patterns()
+        patterns = project.patterns()
+        layout = Layout.of(project, for_source=True) if any(p["notes"] for p in patterns.values()) else None
+        channels = {c["iid"]: c for c in project.channels()}
+        self.project, self.patterns, self.channels = project, patterns, channels
+        self.layout, self.mtime, self._stamp = layout, stat.st_mtime, stamp
+        export._nearby.clear()
 
     def changed_on_disk(self) -> bool:
         try:
-            return os.path.getmtime(self.path) != self.mtime
+            stat = os.stat(self.path)
+            return (stat.st_mtime_ns, stat.st_size) != self._stamp
         except OSError:
             return False
 
@@ -130,8 +141,7 @@ class Source:
         return sorted(out, key=lambda c: order[c.kind])
 
     def _notes(self, num: int):
-        from .transfer import Layout
-        a, b = Layout.of(self.project).notes[num]
+        a, b = self.layout.notes[num]
         for e in self.project.events[a:b]:
             if e.id == flp.PAT_NOTES and len(e.data) % flp.NOTE_SIZE == 0:
                 for off in range(0, len(e.data), flp.NOTE_SIZE):
@@ -144,7 +154,7 @@ class Source:
         if pat is not None:
             raise TransferError("Pattern 没有单独的文件：它是连同音源一起发送的，用“发送到 FL”或直接拖进 FL")
         if channel_mode == SAMPLE:
-            found = export.sample_file(self.project, self.path, chan)
+            found = export.sample_file(self.project, self.path, chan, reject_ambiguous=True)
             if found is not None:
                 return [found]
         return [self.drag_file(key, PRESET)]
@@ -155,9 +165,8 @@ class Source:
 
     def _note_counts(self, num: int) -> dict[int, int]:
         import struct
-        from .transfer import Layout
         counts: dict[int, int] = {}
-        a, b = Layout.of(self.project).notes[num]
+        a, b = self.layout.notes[num]
         for e in self.project.events[a:b]:
             if e.id == flp.PAT_NOTES:
                 for off in range(0, len(e.data), flp.NOTE_SIZE):
@@ -182,7 +191,7 @@ class Source:
         pat, chan = self.parse_key(key)
         if pat is None:
             if channel_mode == SAMPLE:
-                found = export.sample_file(self.project, self.path, chan)
+                found = export.sample_file(self.project, self.path, chan, reject_ambiguous=True)
                 if found is None:
                     raise TransferError("这个通道没有采样文件，或文件已不在原位置")
                 return found
@@ -194,7 +203,7 @@ class Source:
             chan = used[0]
         return export.write_score(self.project, self.path, pat, chan)
 
-    def send_plan(self, keys: list[str], target=None) -> list[tuple[Path, int, int]]:
+    def send_plan(self, keys: list[str], target=None, *, midi_only: bool = False) -> list[tuple[Path, int, int]]:
         """Files to send to the running FL for the chosen cards: (file, channels added, patterns added).
 
         All chosen patterns travel in one preset file together with every channel they play, so
@@ -202,31 +211,39 @@ class Source:
         the channel positions of the receiving project, hence target (live.Target).  A chosen
         channel that such a pattern already brings is not sent a second time.  Channels on their
         own go as a plain preset (FL ignores a bare wav passed this way).
+        With midi_only and at least one Pattern, the batch contains notes and empty samplers.
         """
         pats = [n for n in dict.fromkeys(self.parse_key(k)[0] for k in keys if k.startswith("p"))]
         plan: list[tuple[Path, int, int]] = []
         brought: set[int] = set()
         if pats:
             if target is None:
-                raise TransferError("不知道 FL 里的工程有多少个通道，Pattern 没法带着音源发送")
-            for num in pats:
-                brought |= set(self.patterns[num]["channels"])
+                raise TransferError("发送 Pattern 需要读取 FL 当前工程的通道数")
             path, added = export.write_pattern_preset(self.project, self.path, pats, target.next_channel,
-                                                      target.next_pattern, target.ppq)
+                                                      target.next_pattern, target.ppq, midi_only=midi_only)
             plan.append((path, added, len(pats)))
+            if midi_only:
+                return plan
+            brought.update(self.channels_for_patterns(pats))
         for key in keys:
             if key.startswith("c") and self.parse_key(key)[1] not in brought:
                 plan.append((self.drag_file(key, PRESET), 1, 0))
         return plan
 
-    def merge_into(self, target_path: str, keys: list[str], keep_routing: bool = False):
+    def channels_for_patterns(self, patterns: list[int], *, midi_only: bool = False) -> list[int]:
+        return pattern_channel_order(self.channels, (i for num in patterns for i in self.patterns[num]["channels"]),
+                                     midi_only=midi_only)
+
+    def merge_into(self, target_path: str, keys: list[str], keep_routing: bool = False, *, midi_only: bool = False):
         """Route A: write a new copy of the target with the selected rows added."""
-        dst = Project.load(target_path)
-        t = Transfer(self.project, dst, keep_routing=keep_routing, src_path=self.path)
         pats = sorted({self.parse_key(k)[0] for k in keys if k.startswith("p")})
+        midi_only = midi_only and bool(pats)
+        dst = Project.load(target_path)
+        t = Transfer(self.project, dst, keep_routing=keep_routing, src_path=self.path, midi_only=midi_only)
         chans = sorted({self.parse_key(k)[1] for k in keys if k.startswith("c")})
-        for iid in chans:
-            t.add_channel(iid)
+        if not midi_only:
+            for iid in chans:
+                t.add_channel(iid)
         for num in pats:
             t.add_pattern(num)
         if not (t.report.channels or t.report.patterns):
@@ -236,7 +253,13 @@ class Source:
 
 
 def recent_projects(limit: int = 25) -> list[str]:
-    """FL Studio's recently opened projects, newest first (Windows registry)."""
+    """Recent projects, newest first."""
+    if sys.platform == "darwin":
+        from .live import setting
+        saved = setting("recent_projects", [])
+        if not isinstance(saved, list):
+            return []
+        return [path for path in saved if isinstance(path, str) and os.path.isfile(path)][:limit]
     try:
         import winreg
     except ImportError:

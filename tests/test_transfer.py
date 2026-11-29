@@ -1,12 +1,16 @@
 """Transfer tests on synthetic projects laid out like FL 25.2.5 saves them."""
+import io
 import struct
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fltransfer.flp import Event, NOTE_STRUCT, Project  # noqa: E402
+from fltransfer.__main__ import check
+from fltransfer.flp import Event, FL_VERSION_BANNER, NOTE_STRUCT, Project  # noqa: E402
 from fltransfer.transfer import (Layout, Transfer, TransferError, default_output,  # noqa: E402
                                  find_channel, find_pattern)
 
@@ -38,8 +42,9 @@ def channel(iid, name, kind=0, sample="", insert=0, group=0):
 def project(channels, patterns, groups=("Unsorted",), version=b"25.2.5.5319\0", ppq=96):
     """patterns: {num: (name or None, [notes])}"""
     ev = [Event(199, version)]
-    if version.startswith(b"25.2.5"):
-        ev += [Event(172, b"\1\1\0"), Event(192, T("FL Studio 25.2.5.5319.5319"))]
+    if version.startswith((b"25.2", b"26.")):
+        version_text = version.decode("ascii").rstrip("\0")
+        ev.append(Event(FL_VERSION_BANNER, T(f"FL Studio {version_text}")))
     ev += [Event(156, D(140000)), Event(67, W(1))]
     ev += [Event(231, T(g)) for g in groups]
     for num, (_, notes) in patterns.items():
@@ -66,6 +71,20 @@ def source():
          2: (None, [note(0, 1, key=72)]),
          3: ("Empty", [])},
         groups=("Audio", "Drums"))
+
+
+def layered_source():
+    def layer(iid, name, children):
+        block = channel(iid, name, kind=3)
+        after_insert = next(i + 1 for i, event in enumerate(block) if event.id == 104)
+        block[after_insert:after_insert] = [Event(94, W(child)) for child in children] + [Event(144, D(3))]
+        return block
+
+    return project(
+        [layer(0, "Layer Lead", [4, 2]), channel(1, "Independent Synth", kind=2) + [Event(94, W(5))],
+         channel(2, "Child A", sample="Child A.wav"), layer(3, "Layer Accent", [4]),
+         channel(4, "Child B", sample="Child B.wav"), channel(5, "Unused")],
+        {1: ("Mixed", [note(0, 0), note(24, 1), note(48, 2)]), 2: ("Accent", [note(0, 3)])})
 
 
 def target():
@@ -140,6 +159,25 @@ class TransferTest(unittest.TestCase):
         self.assertLess(lay.meta[2][0], lay.channels[1][1])        # meta block sits after channel 0
         self.assertEqual(t.report.patterns, [(1, 2, "Drums (2)", 3)])
 
+    def test_merge_patterns_keep_layer_children_and_reuse_an_already_copied_child(self):
+        src, dst = layered_source(), target()
+        original = src.dump()
+        t = Transfer(src, dst)
+        child = t.add_channel(4)
+        self.assertEqual(t.add_pattern(1), 2)
+        self.assertEqual(t.add_pattern(2), 3)
+        t.verify()
+        out = Project.parse(dst.dump())
+        named = {c["name"]: c for c in out.channels()}
+        self.assertEqual(out.n_channels, 7)
+        self.assertEqual(named["Layer Lead"]["children"], [child, named["Child A"]["iid"]])
+        self.assertEqual(named["Layer Accent"]["children"], [child])
+        self.assertEqual(out.patterns()[1]["channels"], {1})
+        self.assertEqual(out.patterns()[2]["channels"],
+                         {named[name]["iid"] for name in ("Layer Lead", "Independent Synth", "Child A")})
+        self.assertEqual(out.patterns()[3]["channels"], {named["Layer Accent"]["iid"]})
+        self.assertEqual(src.dump(), original)
+
     def test_unnamed_pattern_and_reuse_existing_channel(self):
         src, dst = source(), target()
         t = Transfer(src, dst)
@@ -186,6 +224,38 @@ class TransferTest(unittest.TestCase):
             t.save_new(out)
             self.assertEqual(default_output(first).name, "Song (transfer 2).flp")
             self.assertEqual(Project.load(out).n_channels, 3)
+
+    def test_save_preserves_competing_output_and_existing_partial_file(self):
+        first = Transfer(source(), target())
+        first.add_pattern(1)
+        other = Transfer(source(), target())
+        other.add_channel(2)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "Song.flp"
+            partial = path.with_name("Song.flp.part")
+            partial.write_bytes(b"previous unfinished save")
+            verify = first.verify
+
+            def finish_other_save():
+                verify()
+                other.save_new(path)
+
+            with patch.object(first, "verify", side_effect=finish_other_save):
+                with self.assertRaisesRegex(TransferError, "refusing to overwrite"):
+                    first.save_new(path)
+            self.assertEqual(path.read_bytes(), other.dst.dump())
+            self.assertEqual(partial.read_bytes(), b"previous unfinished save")
+            self.assertEqual(set(Path(folder).iterdir()), {path, partial})
+
+    def test_check_counts_unreadable_files_and_missing_roots(self):
+        summary = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(summary):
+            good = Path(folder) / "Good.flp"
+            good.write_bytes(target().dump())
+            self.assertEqual(check([str(good)]), 0)
+            (Path(folder) / "Incomplete.flp").write_bytes(b"FLhd")
+            self.assertEqual(check([folder, str(Path(folder) / "missing")]), 1)
+        self.assertIn("total 3, problems 2", summary.getvalue())
 
     def test_missing_sample_is_reported_not_fatal(self):
         src, dst = source(), target()

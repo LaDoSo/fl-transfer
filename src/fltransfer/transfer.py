@@ -18,18 +18,20 @@ from __future__ import annotations
 
 import os
 import struct
+import sys
+import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from . import flp
-from .flp import Event, FLPError, Project
+from .flp import CH_LAYER_CHILD, LAYER, Event, FLPError, Project
 
 CH_MIXER_TRACK = 104      # word: mixer insert the channel is routed to, 0 = master
 CH_GROUP = 145            # dword: index into the channel filter groups (231)
-CH_LAYER_CHILD = 94       # word: child iid of a layer channel
 HEAD_END = (226, 227)     # first events after the pattern note blocks
 
-SAMPLER, PLUGIN, LAYER, AUDIO_CLIP, AUTOMATION = 0, 2, 3, 4, 5
+SAMPLER, PLUGIN, AUDIO_CLIP, AUTOMATION = 0, 2, 4, 5
 COPYABLE = {SAMPLER: "sampler", AUDIO_CLIP: "audio clip", PLUGIN: "plugin"}
 MIN_TARGET = (24,)
 MIN_SOURCE = (20,)
@@ -39,12 +41,104 @@ class TransferError(FLPError):
     pass
 
 
+MAX_PATTERN = 999
+
+
+def check_pattern_range(first: int, count: int) -> None:
+    if count < 1 or first < 1 or first + count - 1 > MAX_PATTERN:
+        raise TransferError(f"从 Pattern #{first} 起追加 {count} 个 Pattern 会超出 FL 的编号范围（1–{MAX_PATTERN}）。")
+
+
+def remap_notes(data: bytes, channels: dict[int, int], source_ppq: int, target_ppq: int) -> bytes:
+    if len(data) % flp.NOTE_SIZE or min(source_ppq, target_ppq) <= 0:
+        raise TransferError("音符记录或工程时间精度（PPQ）无效。")
+    out = bytearray(data)
+    for off in range(0, len(data), flp.NOTE_SIZE):
+        pos, _, chan, length = struct.unpack_from("<IHHI", data, off)
+        if chan not in channels:
+            raise TransferError(f"音符引用的通道 #{chan} 没有对应的目标通道。")
+        struct.pack_into("<H", out, off + 6, channels[chan])
+        if source_ppq != target_ppq:
+            pos = round(pos * target_ppq / source_ppq)
+            length = max(1, round(length * target_ppq / source_ppq)) if length else 0
+            if max(pos, length) > 0xffffffff:
+                raise TransferError("按目标工程的时间精度换算后，音符位置或时值超出文件范围。")
+            struct.pack_into("<I", out, off, pos)
+            struct.pack_into("<I", out, off + 8, length)
+    return bytes(out)
+
+
 def _ver(p: Project) -> tuple[int, ...]:
     return flp._version_tuple(p.version.encode())
 
 
 def _text(s: str) -> bytes:
     return s.encode("utf-16-le") + b"\0\0"
+
+
+def empty_sampler_channel(iid: int, original: dict, *, unicode: bool = True) -> list[Event]:
+    """A new native Sampler with the source channel's label and color."""
+    name = original["name"] or f"通道 {original['iid']}"
+    name_id = flp.PLUGIN_NAME if unicode else flp.CH_NAME_OLD
+    name_data = (name + "\0").encode("utf-16-le" if unicode else "latin-1", "replace")
+    events = [
+        Event(flp.CH_NEW, struct.pack("<H", iid)),
+        Event(flp.CH_TYPE, bytes([SAMPLER])),
+        Event(name_id, name_data),
+    ]
+    if original["color"] is not None:
+        events.append(Event(flp.CH_COLOR, bytes(original["color"]) + b"\0"))
+    events.extend([
+        Event(flp.CH_ENABLED, b"\x01"),
+        Event(CH_MIXER_TRACK, struct.pack("<H", 0)),
+        Event(CH_GROUP, struct.pack("<I", 0)),
+    ])
+    return events
+
+
+def pattern_channel_order(channels: dict[int, dict], note_channels: Iterable[int], *,
+                          midi_only: bool = False) -> list[int]:
+    """Collect each needed channel once, placing children ahead of their Layers."""
+    requested = sorted(set(note_channels))
+    used = set(requested)
+    layers = []
+    for iid in requested:
+        channel = channels.get(iid)
+        if channel is None:
+            raise TransferError(f"Pattern 的音符引用了不存在的通道 #{iid}。")
+        if midi_only:
+            continue
+        kind = channel["type"]
+        if kind == LAYER:
+            layers.append(iid)
+            label = channel["name"] or f"#{iid}"
+            for child in channel["children"]:
+                item = channels.get(child)
+                if item is None:
+                    raise TransferError(f"Layer「{label}」引用的子通道 #{child} 在来源工程里找不到。")
+                if item["type"] not in COPYABLE:
+                    name = item["name"] or f"#{child}"
+                    raise TransferError(f"Layer「{label}」的子通道「{name}」无法带音源导入。")
+                used.add(child)
+        elif kind not in COPYABLE:
+            raise TransferError(f"Pattern 用到的通道 #{iid} 类型为 {flp.CH_TYPES.get(kind, kind)}，"
+                                "保留音源模式暂不支持。可以开启「Pattern 仅导入 MIDI」传送音符。")
+    # FL processes child links as it reads a Layer, using positions in the receiving project.
+    return sorted(used.difference(layers)) + layers
+
+
+def copy_channel_block(events: list[Event], *, layer_links: dict[int, int] | None = None) -> list[Event]:
+    """Copy a block with target IDs for active links and omit inactive source references."""
+    block = []
+    for event in events:
+        if event.id != CH_LAYER_CHILD:
+            block.append(Event(event.id, event.data))
+        elif layer_links is not None:
+            child = event.value
+            if child not in layer_links:
+                raise TransferError(f"Layer 的子通道 #{child} 没有对应的目标通道。")
+            block.append(Event(event.id, struct.pack("<H", layer_links[child])))
+    return block
 
 
 @dataclass
@@ -58,12 +152,19 @@ class Layout:
     groups: list[str] = field(default_factory=list)
 
     @classmethod
-    def of(cls, p: Project) -> "Layout":
+    def of(cls, p: Project, *, for_source: bool = False) -> "Layout":
         ev = p.events
         ids = [e.id for e in ev]
-        if flp.ARR_NEW not in ids:
-            raise TransferError("no arrangement event (99): not a full project of a supported version")
-        tail = ids.index(flp.ARR_NEW)
+        if flp.ARR_NEW in ids:
+            tail = ids.index(flp.ARR_NEW)
+        elif for_source and p.format == 0 and (10,) <= _ver(p) < (13,):
+            # Before multiple arrangements, FL wrote playlist items or tracks immediately
+            # after the channels. An empty playlist can begin with its first track.
+            tail = next((i for i, eid in enumerate(ids) if eid in (flp.PLAYLIST, flp.TRACK_DATA)), None)
+            if tail is None or any(eid in (flp.CH_NEW, flp.PAT_NEW) for eid in ids[tail:]):
+                raise TransferError("无法确定旧工程的通道边界，请在 FL 中另存为新的 .flp。")
+        else:
+            raise TransferError("缺少编排记录（99），无法确定工程的通道边界。请在 FL 中另存为新的 .flp。")
         first = ids.index(flp.CH_NEW) if flp.CH_NEW in ids[:tail] else tail
         lay = cls(first, tail)
         uni = p.unicode
@@ -74,7 +175,7 @@ class Layout:
         while i < lay.head_end:
             if ids[i] == flp.PAT_NEW:
                 j = i + 1
-                while j < lay.head_end and ids[j] in (flp.PAT_NOTES, flp.PAT_CTRL):
+                while j < lay.head_end and ids[j] != flp.PAT_NEW:
                     j += 1
                 lay.notes[ev[i].value] = (i, j)
                 i = j
@@ -98,6 +199,11 @@ class Layout:
             raise TransferError(f"channel ids are not 0..n-1 in file order: {iids[:20]}")
         if p.n_channels != len(iids):
             raise TransferError(f"header says {p.n_channels} channels, file has {len(iids)}")
+        if for_source:
+            all_notes = sum(len(e.data) for e in ev if e.id == flp.PAT_NOTES)
+            located = sum(len(e.data) for a, b in lay.notes.values() for e in ev[a:b] if e.id == flp.PAT_NOTES)
+            if located != all_notes:
+                raise TransferError("无法完整定位来源工程的 Pattern 音符。请在 FL 中另存为新的 .flp。")
         return lay
 
     def meta_insert(self) -> int:
@@ -130,9 +236,10 @@ class Transfer:
     """One copy operation from src into dst.  Use add_channels / add_patterns, then verify/save."""
 
     def __init__(self, src: Project, dst: Project, *, force: bool = False,
-                 keep_routing: bool = False, src_path: str | None = None):
+                 keep_routing: bool = False, src_path: str | None = None, midi_only: bool = False):
         self.src, self.dst = src, dst
         self.keep_routing = keep_routing
+        self.midi_only = midi_only
         self.src_dir = os.path.dirname(os.path.abspath(src_path)) if src_path else None
         self.report = Report()
         self._original = [(e, e.id, e.data) for e in dst.events]
@@ -157,7 +264,7 @@ class Transfer:
             self.report.warnings.append(f"来源是 FL {src.version} 存的，目标是 FL {dst.version} 存的")
         if not (src.unicode and dst.unicode):
             raise TransferError("projects older than FL 11.5 are not supported")
-        self.src_lay = Layout.of(src)
+        self.src_lay = Layout.of(src, for_source=True)
         self.src_channels = {c["iid"]: c for c in src.channels()}
         self.src_patterns = src.patterns()
 
@@ -181,12 +288,30 @@ class Transfer:
         """Absolute file path of a sample reference, or None if it cannot be resolved here."""
         if not path:
             return None
+        if sys.platform == "darwin":
+            return self._resolve_mac_sample(path)
         p = path
         if p.startswith("%"):
             return None  # FL variable such as %FLStudioFactoryData%: FL resolves it itself
         if not os.path.isabs(p) and self.src_dir:
             p = os.path.join(self.src_dir, p)
         return p
+
+    def _resolve_mac_sample(self, path: str) -> str | None:
+        from .export import _find_nearby, expand_fl_path
+
+        expanded = expand_fl_path(path)
+        if os.path.isfile(expanded) and os.path.isabs(expanded):
+            return expanded
+        if self.src_dir:
+            if not os.path.isabs(expanded) and not PureWindowsPath(path).drive and not path.startswith("%"):
+                expanded = os.path.join(self.src_dir, expanded)
+                if os.path.isfile(expanded):
+                    return expanded
+            found = _find_nearby(self.src_dir, path, reject_ambiguous=True)
+            if found:
+                return str(found)
+        return expanded if not path.startswith("%") else path.replace("\\", "/")
 
     # ---- channels --------------------------------------------------------
     def add_channel(self, src_iid: int) -> int:
@@ -195,34 +320,44 @@ class Transfer:
         info = self.src_channels.get(src_iid)
         if info is None:
             raise TransferError(f"source has no channel #{src_iid}")
-        if info["type"] not in COPYABLE:
+        if not self.midi_only and info["type"] not in COPYABLE:
             kind = flp.CH_TYPES.get(info["type"], str(info["type"]))
             raise TransferError(f"channel #{src_iid} {info['name']!r} is a {kind} channel; "
                                 "only sampler, audio clip and plugin channels can be copied")
-        _, start, end = next(c for c in self.src_lay.channels if c[0] == src_iid)
+        return self._append_channel(src_iid)
+
+    def _append_channel(self, src_iid: int) -> int:
+        info = self.src_channels[src_iid]
         lay = Layout.of(self.dst)
         new_iid = len(lay.channels)
-        block = [Event(e.id, e.data) for e in self.src.events[start:end]]
-        group = self._dst_group_for(block)
-        for e in block:
-            if e.id == flp.CH_NEW:
-                e.data = struct.pack("<H", new_iid)
-            elif e.id == CH_MIXER_TRACK and not self.keep_routing:
-                e.data = struct.pack("<H", 0)
-            elif e.id == CH_GROUP:
-                e.data = struct.pack("<I", group)
-            elif e.id == flp.SAMPLE_PATH:
-                path = e.text(True)
-                real = self._resolve_sample(path)
-                if real and real != path:
-                    e.data = _text(real)
-                if real and not os.path.isfile(real):
-                    self.report.missing_samples.append(real)
+        if new_iid >= 0xffff:
+            raise TransferError("目标工程没有足够的通道编号可用。")
+        if self.midi_only:
+            block = empty_sampler_channel(new_iid, info)
+        else:
+            _, start, end = next(c for c in self.src_lay.channels if c[0] == src_iid)
+            layer_links = self._chan_map if info["type"] == LAYER else None
+            block = copy_channel_block(self.src.events[start:end], layer_links=layer_links)
+            group = self._dst_group_for(block)
+            for e in block:
+                if e.id == flp.CH_NEW:
+                    e.data = struct.pack("<H", new_iid)
+                elif e.id == CH_MIXER_TRACK and not self.keep_routing:
+                    e.data = struct.pack("<H", 0)
+                elif e.id == CH_GROUP:
+                    e.data = struct.pack("<I", group)
+                elif e.id == flp.SAMPLE_PATH:
+                    path = e.text(True)
+                    real = self._resolve_sample(path)
+                    if real and real != path:
+                        e.data = _text(real)
+                    if real and not os.path.isfile(real):
+                        self.report.missing_samples.append(real)
         self._insert(lay.tail, block)
         self.dst.n_channels += 1
         self._chan_map[src_iid] = new_iid
         self.report.channels.append((src_iid, new_iid, info["name"]))
-        if info["type"] == PLUGIN:
+        if not self.midi_only and info["type"] == PLUGIN:
             self.report.warnings.append(
                 f"通道 {info['name']} 是插件（{info['internal']}），目标电脑上要装有这个插件")
         return new_iid
@@ -244,13 +379,16 @@ class Transfer:
             raise TransferError(f"source has no pattern #{src_num}")
         if info["legacy"]:
             raise TransferError(f"pattern #{src_num} uses a pre-FL4 note layout")
-        for iid in sorted(info["channels"]):
+        new_num = max((e.value for e in self.dst.events if e.id == flp.PAT_NEW), default=0) + 1
+        check_pattern_range(new_num, 1)
+        missing = info["channels"].difference(self._chan_map)
+        ordered = pattern_channel_order(self.src_channels, missing, midi_only=self.midi_only)
+        if self.dst.n_channels + sum(iid not in self._chan_map for iid in ordered) > 0xffff:
+            raise TransferError("目标工程没有足够的通道编号可用。")
+        for iid in ordered:
             if iid not in self._chan_map:
-                self.add_channel(iid)
+                self._append_channel(iid)
         lay = Layout.of(self.dst)
-        used = set(lay.notes) | set(lay.meta) | {e.value for e in self.dst.events if e.id == flp.PAT_NEW}
-        new_num = max(used, default=0) + 1
-        scale = self.dst.ppq / self.src.ppq
         head: list[Event] = []
         if src_num in self.src_lay.notes:
             a, b = self.src_lay.notes[src_num]
@@ -258,7 +396,7 @@ class Transfer:
                 if e.id == flp.PAT_NEW:
                     head.append(Event(e.id, struct.pack("<H", new_num)))
                 elif e.id == flp.PAT_NOTES:
-                    head.append(Event(e.id, self._remap_notes(e.data, scale)))
+                    head.append(Event(e.id, remap_notes(e.data, self._chan_map, self.src.ppq, self.dst.ppq)))
                 elif e.id == flp.PAT_CTRL and e.data:
                     self.report.warnings.append(
                         f"Pattern #{src_num} 里的事件自动化（{len(e.data) // 12} 个点）没有复制")
@@ -273,7 +411,7 @@ class Transfer:
                 elif e.id == flp.PAT_NAME:
                     name = _unique(e.text(True), taken)
                     meta.append(Event(e.id, _text(name)))
-                else:
+                elif not self.midi_only or e.id == flp.PAT_COLOR:
                     meta.append(Event(e.id, e.data))
         # insert the later position first so the earlier index stays valid
         if meta:
@@ -282,18 +420,6 @@ class Transfer:
             self._insert(lay.head_end, head)
         self.report.patterns.append((src_num, new_num, name, info["notes"]))
         return new_num
-
-    def _remap_notes(self, data: bytes, scale: float) -> bytes:
-        out = bytearray(data)
-        for off in range(0, len(data), flp.NOTE_SIZE):
-            pos, _flags, chan, length = struct.unpack_from("<IHHI", data, off)
-            if chan not in self._chan_map:
-                raise TransferError(f"note refers to channel #{chan}, which has no mapping")
-            struct.pack_into("<H", out, off + 6, self._chan_map[chan])
-            if scale != 1:
-                struct.pack_into("<I", out, off, round(pos * scale))
-                struct.pack_into("<I", out, off + 8, round(length * scale))
-        return bytes(out)
 
     # ---- finishing ---------------------------------------------------------
     def verify(self) -> None:
@@ -321,9 +447,16 @@ class Transfer:
         if path.exists():
             raise TransferError(f"refusing to overwrite {path}")
         self.verify()
-        tmp = path.with_name(path.name + ".part")
-        tmp.write_bytes(self.dst.dump())
-        os.replace(tmp, path)
+        with tempfile.TemporaryDirectory(dir=path.parent, prefix=".fltransfer-") as stage:
+            tmp = Path(stage) / "project.part"
+            tmp.write_bytes(self.dst.dump())
+            try:
+                if os.name == "nt":
+                    tmp.rename(path)     # Windows rename fails if another save claimed the name.
+                else:
+                    os.link(tmp, path)   # Publish the complete file without replacing an existing name.
+            except FileExistsError as exc:
+                raise TransferError(f"refusing to overwrite {path}") from exc
         return path
 
 

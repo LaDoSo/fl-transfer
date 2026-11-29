@@ -13,9 +13,9 @@ import time
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import __version__, audition, live, peaks
+from . import __version__, audition, live, macos, peaks
 from .flp import FLPError
 from .model import PRESET, SAMPLE, Clip, Source, recent_projects
 
@@ -52,6 +52,11 @@ PAD = 14
 SECTIONS = (("pattern", "PATTERN"), ("audio", "采样"), ("plugin", "乐器通道"), ("other", "不支持的通道"))
 WAVE_COLUMNS = 420
 MAX_NOTES_DRAWN = 1500
+MACOS = sys.platform == "darwin"
+SELECT_KEY = "Command" if MACOS else "Control"
+SELECT_LABEL = "⌘ / Shift" if MACOS else "Ctrl / Shift"
+TOGGLE_MODIFIER = 0x0008 if MACOS else 0x0004
+MULTI_MODIFIERS = TOGGLE_MODIFIER | 0x0001
 
 
 def rgb(color) -> str:
@@ -136,6 +141,53 @@ class FlatButton(tk.Label):
         self.configure(background=rgb(bg), foreground=rgb(fg))
 
 
+class SaveTimeoutDialog(simpledialog.Dialog):
+    def __init__(self, app: App, detail: str):
+        self.app = app
+        self.detail = detail
+        super().__init__(app.root, title="未确认自动保存")
+
+    def body(self, frame) -> None:
+        self.configure(background=PANEL)
+        self.resizable(False, False)
+        frame.configure(background=PANEL)
+        tk.Label(
+            frame, text=f"{self.detail}\n\n"
+                        "1. 切到 FL Studio，用「文件 → 保存」，等 FL 完成保存。\n"
+                        "2. 回来点「已保存，继续导入」，选择 FL 当前打开的那份工程。",
+            background=PANEL, foreground=TEXT, font=self.app.f_ui, wraplength=480,
+            justify="left", anchor="w"
+        ).pack(fill="x", padx=PAD, pady=(PAD, 6))
+        self.feedback = tk.Label(frame, background=PANEL, foreground=GOOD, font=self.app.f_small, anchor="w")
+        self.feedback.pack(fill="x", padx=PAD, pady=(0, 6))
+
+    def buttonbox(self) -> None:
+        bar = tk.Frame(self, background=PANEL)
+        bar.pack(fill="x", padx=PAD + 5, pady=(0, PAD))
+        copy = ttk.Button(bar, text="复制本次日志", style="Dark.TButton",
+                          command=lambda: self.app.copy_save_log(self.show_copy_status))
+        copy.pack(side="left")
+        cancel = ttk.Button(bar, text="取消", style="Dark.TButton", command=self.cancel)
+        cancel.pack(side="right")
+        confirm = ttk.Button(bar, text="已保存，继续导入", style="Dark.TButton", command=self.ok)
+        confirm.pack(side="right", padx=(8, 6))
+        self.initial_focus = copy
+
+        def activate(event):
+            event.widget.invoke()
+            return "break"
+
+        for widget in (copy, confirm, cancel):
+            widget.bind("<Return>", activate)
+        self.bind("<Escape>", self.cancel)
+
+    def show_copy_status(self, text: str, tone: str) -> None:
+        self.feedback.configure(text=text, foreground=GOOD if tone == "ok" else BAD)
+
+    def apply(self) -> None:
+        self.result = True
+
+
 class App:
     def __init__(self, root: tk.Tk, initial: str | None = None):
         self.root = root
@@ -147,6 +199,7 @@ class App:
         self.press = None            # (root x, root y, card) of the last button press
         self.pressed: str | None = None   # card under a held mouse button
         self.flash: dict[str, tuple] = {}   # card -> (colour, label) shown briefly after sending
+        self.sending = False
         self.ghost = None            # the chip that follows the pointer while a card is carried
         self.ghost_over = None
         self.carry: list[str] = []   # cards being dragged towards FL by this window itself
@@ -163,7 +216,7 @@ class App:
 
         root.title(f"FL Transfer {__version__}")
         root.geometry("900x720")
-        root.minsize(520, 440)
+        root.minsize(820 if MACOS else 520, 440)
         root.configure(background=BG)
         self._fonts()
         self._style()
@@ -195,8 +248,13 @@ class App:
                  font=self.f_small, width=10, anchor="e").pack(side="right", padx=(10, 0))
         self.sample_search_var.trace_add("write", self.search_changed)
         self.status = tk.StringVar(value="选一个保存过的 .flp 工程，或者把它拖进这个窗口")
-        tk.Label(top, textvariable=self.status, background=PANEL, foreground=DIM, font=self.f_small,
-                 anchor="w").pack(fill="x", padx=PAD, pady=(0, 10))
+        project_row = tk.Frame(top, background=PANEL)
+        project_row.pack(fill="x", padx=PAD, pady=(0, 8))
+        self.midi_only = tk.BooleanVar(value=False)
+        FlatButton(project_row, "Pattern 仅导入 MIDI", self.describe_pattern_mode,
+                   toggle=self.midi_only, font=self.f_ui).pack(side="right", padx=(8, 0))
+        tk.Label(project_row, textvariable=self.status, background=PANEL, foreground=DIM, font=self.f_small,
+                 anchor="w").pack(side="left", fill="x", expand=True)
         tk.Frame(root, background="#11161a", height=1).pack(fill="x")
 
         # ---- bottom bar (packed before the canvas so the canvas takes what is left)
@@ -208,7 +266,7 @@ class App:
         FlatButton(bar, "发送到 FL", self.send, primary=True, font=self.f_bold).pack(side="left")
         FlatButton(bar, "合并到工程文件…", self.merge, font=self.f_ui).pack(side="left", padx=(8, 0))
         FlatButton(bar, "定位文件", self.reveal, font=self.f_ui).pack(side="left", padx=(8, 0))
-        self.topmost = tk.BooleanVar(value=True)
+        self.topmost = tk.BooleanVar(value=not MACOS)
         FlatButton(bar, "置顶", self.apply_topmost, toggle=self.topmost, font=self.f_ui).pack(side="right")
         self.save_first = tk.BooleanVar(value=bool(live.setting("save_first", False)))
         FlatButton(bar, "发 Pattern 前自动保存 FL 工程", lambda: live.set_setting("save_first", bool(self.save_first.get())),
@@ -216,9 +274,14 @@ class App:
         self.raw_audio = tk.BooleanVar(value=False)
         FlatButton(bar, "采样拖出为音频文件", lambda: None, toggle=self.raw_audio,
                    font=self.f_ui).pack(side="right", padx=(0, 8))
-        self.log = tk.Label(bottom, text="", background=PANEL, foreground=DIM, font=self.f_small, anchor="nw",
+        feedback = tk.Frame(bottom, background=PANEL)
+        feedback.pack(fill="x", padx=PAD, pady=(0, 10))
+        self.copy_log_button = ttk.Button(feedback, text="复制本次日志", style="Dark.TButton",
+                                          command=self.copy_save_log)
+        self.copy_log_button.pack(side="right", anchor="n", padx=(8, 0))
+        self.log = tk.Label(feedback, text="", background=PANEL, foreground=DIM, font=self.f_small, anchor="nw",
                             justify="left", height=3)
-        self.log.pack(fill="x", padx=PAD, pady=(0, 10))
+        self.log.pack(side="left", fill="x", expand=True)
         self.log.bind("<Configure>", lambda e: self.log.configure(wraplength=max(200, e.width - 4)))
 
         # ---- clips
@@ -239,18 +302,20 @@ class App:
         self.canvas.bind("<MouseWheel>", lambda e: self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"))
         self.canvas.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-1, "units"))
         self.canvas.bind("<Button-5>", lambda e: self.canvas.yview_scroll(1, "units"))
-        root.bind("<Control-a>", self.select_all)
+        root.bind(f"<{SELECT_KEY}-a>", self.select_all)
         root.bind("<Escape>", lambda e: self.select([]))
         root.bind("<space>", self.space)
 
-        if HAVE_DND:
+        if getattr(root, "TkdndVersion", None):
             self.canvas.drag_source_register(1, DND_FILES)
             self.canvas.dnd_bind("<<DragInitCmd>>", self.drag_init)
             self.canvas.dnd_bind("<<DragEndCmd>>", self.drag_end)
             root.drop_target_register(DND_FILES)
             root.dnd_bind("<<Drop>>", self.dropped)
-        self.say("选中卡片后点“发送到 FL”，它会出现在 FL 当前打开的工程里。双击卡片也可以发送（采样双击标题栏），"
-                 "Ctrl / Shift 点击可多选。也可以把卡片直接拖进 FL。Pattern 会带着它的音源一起过去。\n"
+        if MACOS:
+            root.createcommand("::tk::mac::OpenDocument", self.open_documents)
+        self.say("选中卡片后可发送到 FL 或合并到工程文件。双击卡片也可以发送（采样双击标题栏）。"
+                 f"{SELECT_LABEL} 点击可多选。也可以把卡片直接拖进 FL。\n"
                  "试听采样：点波形上的任意位置，从那里开始播放；点卡片左上角的播放钮或按空格从头播放，再按一次停止。")
         self.apply_topmost()
         if initial:
@@ -285,6 +350,10 @@ class App:
                         bordercolor=LINE, lightcolor=FIELD, darkcolor=FIELD, padding=4)
         style.map("Dark.TEntry", fieldbackground=[("focus", FIELD)], foreground=[("disabled", DIM)],
                   bordercolor=[("focus", ACCENT)])
+        style.configure("Dark.TButton", background=LINE, foreground=TEXT, bordercolor=LINE, lightcolor=LINE,
+                        darkcolor=LINE, focuscolor=ACCENT, font=self.f_ui, padding=(10, 6))
+        style.map("Dark.TButton", background=[("pressed", FIELD), ("active", "#46535c")],
+                  bordercolor=[("focus", ACCENT)])
         style.configure("Dark.Vertical.TScrollbar", background=LINE, troughcolor=BG, bordercolor=BG, arrowcolor=DIM,
                         lightcolor=LINE, darkcolor=LINE, gripcount=0)
         style.map("Dark.Vertical.TScrollbar", background=[("active", "#46535c")])
@@ -308,33 +377,65 @@ class App:
         self.root.attributes("-topmost", bool(self.topmost.get()))
 
     def browse(self) -> None:
+        if self.sending:
+            return
         path = filedialog.askopenfilename(title="选择来源工程", filetypes=[("FL Studio 工程", "*.flp")])
         if path:
             self.open(path)
 
-    def open(self, path: str) -> None:
-        path = path.strip().strip('"')
+    def open(self, path: str) -> bool:
+        if self.sending:
+            self.path_var.set(self.source.path)
+            return False
+        path = os.path.abspath(path.strip().strip('"'))
         try:
-            self.source = Source(path)
+            source = Source(path)
+            clips = source.clips()
         except (FLPError, OSError) as exc:
-            self.say(f"打不开 {path}\n{exc}")
-            return
-        self.path_var.set(path)
-        self.fill()
+            self.path_var.set(self.source.path if self.source else "")
+            live.record_project_read_failure(path, str(exc))
+            self.say(f"打不开 {path}\n{exc}", "bad")
+            return False
+        if self.source and os.path.normcase(os.path.abspath(self.source.path)) != os.path.normcase(path):
+            self.selected.clear()
+            self.flash.clear()
+            self.hover = self.play_hover = None
+            self.press = self.pressed = self.seek = None
+            self.carry.clear()
+            self.ghost_hide()
+            self.canvas.configure(cursor="")
+            if self.playing:
+                self.stop_play()
+        self.source = source
+        self.path_var.set(source.path)
+        if MACOS:
+            recent = recent_projects()
+            if not recent or recent[0] != path:
+                recent = [path] + [item for item in recent if item != path][:24]
+                live.set_setting("recent_projects", recent)
+            self.combo.configure(values=recent)
+        self.fill(clips)
+        return True
+
+    def open_documents(self, *paths) -> None:
+        for path in paths:
+            if path.casefold().endswith(".flp"):
+                self.open(path)
+                break
 
     def reload(self) -> None:
         if self.source:
             self.open(self.source.path)
 
     def watch(self) -> None:
-        if self.source and self.source.changed_on_disk():
-            self.reload()
-            self.say("来源工程已重新保存，内容已刷新。")
+        if not self.sending and not self.press and not self.carry and self.source and self.source.changed_on_disk():
+            if self.open(self.source.path):
+                self.say("来源工程已重新保存，内容已刷新。")
         live.reap()
         self.root.after(1000, self.watch)
 
-    def fill(self) -> None:
-        self.project_clips = self.source.clips()
+    def fill(self, clips: list[Clip] | None = None) -> None:
+        self.project_clips = self.source.clips() if clips is None else clips
         self.status.set(f"{os.path.basename(self.source.path)}  ·  {self.source.summary()}")
         for clip in self.project_clips:
             if clip.sample and clip.sample not in self.waves:
@@ -716,7 +817,7 @@ class App:
         self.play_job = self.root.after(30, self.play_tick)
 
     def space(self, event=None):
-        if isinstance(self.root.focus_get(), (ttk.Combobox, tk.Entry)):
+        if isinstance(self.root.focus_get(), (ttk.Combobox, tk.Entry, ttk.Button)):
             return None
         if self.playing:
             self.stop_play()
@@ -774,7 +875,7 @@ class App:
         self.draw_marks()
 
     def select_all(self, event=None):
-        if isinstance(self.root.focus_get(), (ttk.Combobox, tk.Entry)):
+        if isinstance(self.root.focus_get(), (ttk.Entry, tk.Entry)):
             return None
         self.select([k for k in self.boxes if self.clips[k].enabled])
         return "break"
@@ -804,12 +905,12 @@ class App:
             a, b = sorted((keys.index(self.selected[-1]), keys.index(key)))
             picked = [k for k in keys[a:b + 1] if self.clips[k].enabled]
             self.select([k for k in self.selected if k not in picked] + picked)
-        elif event.state & 0x0004:                                       # Ctrl: toggle
+        elif event.state & TOGGLE_MODIFIER:
             self.select([k for k in self.selected if k != key] + ([] if key in self.selected else [key]))
         elif key not in self.selected:
             self.select([key])
         self.describe()
-        if not event.state & 0x0005:                     # a plain click on a waveform also plays from there,
+        if not event.state & MULTI_MODIFIERS:           # a plain click on a waveform also plays from there,
             self.seek = self.seek_at(event)              # once the button is let go without a drag
 
     def describe(self) -> None:
@@ -817,9 +918,8 @@ class App:
             clip = self.clips[self.selected[0]]
             if clip.kind == "pattern":
                 names = "、".join(n for _, n in clip.channels)
-                self.say(f"{clip.name}：{len(clip.notes)} 个音符，用到的通道：{names}。\n"
-                         "发送后音符进入 FL 当前选中的 Pattern，落在新通道 ScoreTrack 上；"
-                         "要让音符留在原乐器上，用“合并到工程文件”。")
+                self.say(f"{clip.name} · {len(clip.notes)} 个音符 · {names}\n"
+                         + self.pattern_mode_text())
             elif clip.kind == "audio":
                 where = clip.sample or f"找不到文件（工程里记的是 {clip.sample_name}）"
                 self.say(f"{clip.name}：{clip.detail}\n{where}")
@@ -828,8 +928,16 @@ class App:
         elif self.selected:
             self.say(f"已选中 {len(self.selected)} 项")
 
+    def pattern_mode_text(self) -> str:
+        if self.midi_only.get():
+            return "仅导入选中的 Pattern，每个有音符的原通道用一个空采样器承接。"
+        return "导入 Pattern 时会复制它用到的音源，包括 Layer 及其子通道。"
+
+    def describe_pattern_mode(self) -> None:
+        self.say(self.pattern_mode_text())
+
     def double_click(self, event) -> None:
-        if self.play_at(event) or (self.seek_at(event) and not event.state & 0x0005):
+        if self.play_at(event) or self.seek_at(event) or event.state & MULTI_MODIFIERS:
             self.click(event)                            # two quick clicks on the play button or on a waveform
             return                                       # are two clicks: listening must never send by accident
         key = self.key_at(event)
@@ -841,7 +949,7 @@ class App:
     def chosen(self) -> list[str]:
         keys = [k for k in self.boxes if k in self.selected]             # in display order
         if not keys:
-            self.say("先点选要传的 Pattern 或采样（Ctrl / Shift 点击可多选）。")
+            self.say(f"先点选要传的 Pattern 或采样（{SELECT_LABEL} 点击可多选）。")
         return keys
 
     def mode(self) -> str:
@@ -854,6 +962,8 @@ class App:
 
     def drag_init(self, event):
         """A channel card leaves the window as a file. Anything with a pattern in it is carried instead."""
+        if self.sending:
+            return ("refuse_drop",)
         x = self.canvas.winfo_pointerx() - self.canvas.winfo_rootx()
         y = self.canvas.winfo_pointery() - self.canvas.winfo_rooty()
         key = self.press[2] if self.press else self.key_at(type("Point", (), {"x": x, "y": y}))
@@ -879,13 +989,18 @@ class App:
     def carry_start(self, keys: list[str]) -> None:
         if self.carry:
             return
+        pats = [k for k in keys if k.startswith("p")]
+        if self.midi_only.get() and pats:
+            keys = pats
         self.carry = keys
         self.canvas.configure(cursor="fleur")
         names = "、".join(self.clips[k].name for k in keys[:3]) + (" 等" if len(keys) > 3 else "")
-        self.say(f"正在拖：{names}。拖到 FL 窗口上松开，Pattern 会连同音源一起加进去。", "busy")
+        self.say(f"把 {names} 拖到 FL 窗口上，再松开。", "busy")
         self.ghost_show(keys)
 
     def carry_move(self, event) -> None:
+        if self.sending:
+            return
         if self.carry:
             self.ghost_move(event.x_root, event.y_root)
             return
@@ -911,11 +1026,8 @@ class App:
             return
         self.canvas.configure(cursor="")
         self.ghost_hide()
-        if not live.pointer_over_fl():
-            self.say("没有松在 FL 窗口上，什么都没发送。", "bad")
-            return
         self.select(keys)
-        self.send()
+        self.send(drop_pid=live.pointer_fl_pid() or 0)
 
     # The chip that follows the pointer while a card is carried.  It says what is being dragged
     # and turns orange as soon as letting go would send it.
@@ -934,9 +1046,18 @@ class App:
         inner.pack()
         first = self.clips[keys[0]]
         title = first.name + (f"  等 {len(keys)} 个" if len(keys) > 1 else "")
-        pats = [k for k in keys if k.startswith("p")]
-        chans = {i for k in pats for i, _ in self.clips[k].channels}
-        sub = f"{len(pats)} 个 Pattern + {len(chans)} 个音源" if pats else f"{len(keys)} 个通道"
+        pats = [int(k[1:]) for k in keys if k.startswith("p")]
+        sub = f"{len(keys)} 个通道"
+        if pats:
+            sub = f"{len(pats)} 个 Pattern"
+            midi_only = self.midi_only.get()
+            try:
+                count = len(self.source.channels_for_patterns(pats, midi_only=midi_only))
+            except FLPError:
+                pass  # The send path reports the invalid source references.
+            else:
+                kind = "空采样器" if midi_only else "通道"
+                sub += f" + {count} 个{kind}"
         g.title_label = tk.Label(inner, text="♪  " + self.fit(title, self.f_bold, 260), background=PANEL,
                                  foreground=TEXT, font=self.f_bold, anchor="w")
         g.title_label.pack(fill="x")
@@ -976,164 +1097,228 @@ class App:
 
     def drag_end(self, event) -> None:
         """A channel card was dragged out as a file. If it ended over FL, FL may have a new channel."""
+        self.press = None
         self.pressed = None
         self.draw_marks()
-        if live.pointer_over_fl():
-            live.mark_unsure()
+        if event.action != COPY:
+            return
+        pid = live.pointer_fl_pid()
+        if pid:
+            live.mark_unsure(pid)
             self.say("已拖进 FL。", "ok")
 
     def dropped(self, event):
-        for path in self.root.tk.splitlist(event.data):
-            if path.lower().endswith(".flp"):
-                self.open(path)
-                break
+        self.open_documents(*self.root.tk.splitlist(event.data))
 
-    def may_save(self, name: str) -> bool:
+    def may_save(self, target: live.TargetFile) -> bool:
         """A pattern is only sent after FL has saved the target.  Ask, unless the switch says always."""
         if self.save_first.get():
             return True
         answer = messagebox.askyesnocancel(
-            f"先让 FL 保存 {name}？", parent=self.root, message=(
-                "Pattern 的音符要写明落在目标工程的第几个通道上。FL 不告诉别的程序它现在有几个通道，"
-                "只能让它保存一次，再从文件里读。不这样做，音符就会对不上音源，看起来就是“没有 MIDI”。\n\n"
-                f"是：在 FL 里按一次 Ctrl+S 保存 {name}，然后发送；以后每次都这样，不再询问。\n"
-                "否：只这一次保存并发送，下次再问。\n"
-                "取消：不保存，也不发送。\n\n"
+            f"先让 FL 保存 {target.name}？", parent=self.root, message=(
+                f"将保存 FL 里当前打开的工程，并读取这份文件的通道数。\n{target.path}\n\n"
+                "选“是”会保存并发送，以后自动保存。\n"
+                "选“否”只在这一次保存并发送。\n"
+                "选“取消”会结束本次操作。\n\n"
                 "FL 每次保存都会照常在工程的 Backup 文件夹里留一份 overwritten 备份。"))
         if answer:
             self.save_first.set(True)
             live.set_setting("save_first", True)
         return answer is not None
 
-    def find_target(self, save: bool = False):
-        """The project open in FL, asking once for its file when the name alone does not locate it."""
+    def choose_target_file(self, name: str, folder: str | None = None) -> str:
+        path = filedialog.askopenfilename(
+            parent=self.root, title=f"请选择 FL 当前打开的 {name}，请核对所在文件夹",
+            initialfile=name, initialdir=folder, filetypes=[("FL Studio 工程", ("*.flp", "*.zip"))])
+        if not path:
+            raise live.LiveError("已取消选择目标工程。")
+        if os.path.basename(path).casefold() != name.casefold():
+            raise live.LiveError(f"FL 当前打开的是 {name}，请重新发送并选择对应文件。")
+        return path
+
+    def find_target(self, *, for_pattern: bool, drop_pid: int | None = None) -> live.TargetFile:
+        """Locate the file first for Pattern transfers, which require a fresh save."""
         known = [self.source.path] + list(self.combo.cget("values") or ())
-
-        def notice(text: str) -> None:               # FL is waiting for the user: say so while we wait
-            self.say(text, "bad")
-            self.root.update()
-            self.root.bell()
-
+        if not for_pattern:
+            return live.find_target(known=known)
+        if MACOS and not macos.accessibility(prompt=True):
+            raise live.LiveError(macos.ACCESS_MESSAGE)
+        hwnd, pid, _ = live.pattern_window(drop_pid)
         try:
-            return live.find_target(known=known, save=save, notice=notice)
+            return live.locate_target(known=known, pid=pid, hwnd=hwnd)
         except live.TargetUnknown as exc:
             if not exc.name:
                 raise
-            path = filedialog.askopenfilename(
-                parent=self.root, title=f"FL 里开着的 {exc.name} 放在哪里？（只读取通道数，不会改它）",
-                initialfile=exc.name, filetypes=[("FL Studio 工程", "*.flp")])
-            if not path:
-                raise
-            if os.path.basename(path).lower() != exc.name.lower():
-                raise live.LiveError(f"选的文件不是 {exc.name}，没有发送。")
-            live.remember_path(path)
-            return live.find_target(known=known, save=save, notice=notice)
+            self.say(str(exc), "busy")
+            return live.locate_target(path=self.choose_target_file(exc.name), pid=pid, hwnd=hwnd)
+
+    def pump_send(self) -> None:
+        self.root.update()
+        if not self.root.winfo_exists():
+            raise tk.TclError("FL Transfer window closed")
+
+    def copy_save_log(self, report=None) -> None:
+        report = report or self.say
+        entry = live.copyable_log()
+        if not entry:
+            report("还没有日志。这里会记录打开工程时的错误和发送结果。", "bad")
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(entry)
+        except tk.TclError:
+            report("剪贴板暂不可用，请再点一次。", "bad")
+            return
+        report("已复制本次日志，可直接粘贴。", "ok")
+
+    def save_target(self, target: live.TargetFile) -> live.Target:
+        self.say(f"正在等待 FL 保存目标工程。若 FL 没有响应，可以在 FL 里手动保存。\n{target.path}", "busy")
+        self.pump_send()
+
+        def notice(text: str) -> None:               # FL is waiting for the user: say so while we wait
+            self.say(text, "bad")
+            self.pump_send()
+            self.root.bell()
+
+        timeout = 45 if target.name.casefold().endswith(".zip") else 15
+        try:
+            return live.find_target(path=target.path, pid=target.pid, hwnd=target.hwnd, save=True,
+                                    notice=notice, timeout=timeout, on_wait=self.pump_send, continue_log=True)
+        except live.SaveUnconfirmed as exc:
+            if not SaveTimeoutDialog(self, str(exc)).result:
+                raise live.LiveError("已取消发送。") from None
+        path = self.choose_target_file(target.name, os.path.dirname(target.path))
+        live.record_send_log(f"用户选择已保存的目标工程 = {path}")
+        return live.find_target(path=path, pid=target.pid, hwnd=target.hwnd,
+                                confirmed_saved=True, continue_log=True)
 
     def fl_executable(self, pid: int | None) -> str:
         exe = live.find_fl(pid)
         if exe:
             return exe
-        path = filedialog.askopenfilename(parent=self.root, title="请选择 FL Studio 安装目录里的 FL64.exe 或 FL.exe",
-                                          filetypes=[("FL Studio 程序", live.EXE_NAMES)])
+        prompt = macos.FL_APP_PROMPT if MACOS else "请选择 FL Studio 安装目录里的 FL64.exe 或 FL.exe"
+        types = "*.app" if MACOS else live.EXE_NAMES
+        path = filedialog.askopenfilename(parent=self.root, title=prompt, filetypes=[("FL Studio 程序", types)])
         if not path:
             raise live.LiveError("已取消选择 FL Studio 程序。")
         if not live.is_fl_exe(path):
-            raise live.LiveError("请选择 FL Studio 安装目录里的 FL64.exe 或 FL.exe。")
+            raise live.LiveError(prompt)
         path = os.path.normpath(path)
         live.set_setting("fl_exe", path)
         return path
 
-    def send(self, event=None) -> None:
-        if not self.source:
+    def send(self, event=None, *, drop_pid: int | None = None) -> None:
+        if self.sending or not self.source:
             return
         keys = self.chosen()
         if not keys:
             return
-        running = live.fl_running()
-        if not running:
-            self.say(live.FL_NOT_RUNNING, "bad")
-            return
+        pattern = any(k.startswith("p") for k in keys)
+        method = "拖入 Pattern" if drop_pid is not None else "发送 Pattern" if pattern else "发送通道"
+        live.start_send_log(self.source.path, method, len(keys))
+        self.sending = True
+        try:
+            self.send_cards(keys, drop_pid=drop_pid)
+        finally:
+            self.sending = False
+
+    def send_cards(self, keys: list[str], *, drop_pid: int | None = None) -> None:
         with_pattern = any(k.startswith("p") for k in keys)
+        midi_only = with_pattern and self.midi_only.get()
+        if midi_only:
+            keys = [k for k in keys if k.startswith("p")]
+        channel_kind = "空采样器" if midi_only else "通道"
+        if with_pattern:
+            live.record_send_log(f"Pattern 模式 = {'仅导入 MIDI' if midi_only else '保留音源'}")
         done: list[str] = []
+        current_file = None
         target = None
         self.flash_cards(keys, ACCENT, "发送中…", 60000)
         self.say("正在发送…", "busy")
-        self.root.update()
         first_channel = first_pattern = 0
         try:
+            if drop_pid == 0:
+                raise live.LiveError("松开时鼠标没有在 FL 窗口上。请拖到目标 FL 窗口再松开。")
+            if live.pending():
+                raise live.LiveError("上一笔发送仍在等待 FL。请先在 FL 查看它是否已导入。")
+            running = live.fl_running()
+            if not running:
+                raise live.LiveError(live.FL_NOT_RUNNING)
+            self.pump_send()
             try:
-                target = self.find_target()
+                if with_pattern or running == 1:
+                    target = self.find_target(for_pattern=with_pattern, drop_pid=drop_pid)
             except live.LiveError:
                 if with_pattern:                  # channels alone do not need the target's numbers
                     raise
+            if target:
+                live.record_send_log(f"目标工程 = {target.path}\n目标 FL PID = {target.pid}")
             exe = self.fl_executable(target.pid if target else None)
+            live.record_send_log(f"FL 程序 = {exe}")
             if with_pattern:
                 # FL saves first so the channel count matches the project that will receive the notes.
-                if not self.may_save(target.name):
-                    self.flash.clear()
-                    self.draw_marks()
-                    self.say("已取消，没有保存，也没有发送。", "bad")
-                    return
-                self.say(f"正在让 FL 保存 {target.name}…", "busy")
-                self.root.update()
-                target = self.find_target(save=True)
+                if not self.may_save(target):
+                    raise live.LiveError("已取消保存和发送。")
+                target = self.save_target(target)
             if target:
                 first_channel, first_pattern = target.next_channel, target.next_pattern
-            for path, channels, patterns in self.source.send_plan(keys, target):
-                live.send(path, exe=exe)
-                if target:
+            for path, channels, patterns in self.source.send_plan(keys, target, midi_only=midi_only):
+                current_file = path.name
+                if with_pattern and not patterns:
+                    live.check_send_target(target)
+                live.record_send_log(f"准备交给 FL = {path.name}（{channels} 个通道，{patterns} 个 Pattern）")
+                self.say(f"正在等待 FL 接收{channel_kind}…", "busy")
+                live.send(path, exe=exe, wait=True, on_wait=self.pump_send,
+                          pattern_target=target if patterns else None,
+                          on_exit=lambda code: live.record_send_log(f"FL 传送进程退出码 = {code}"))
+                done.append(f"{patterns} 个 Pattern + {channels} 个{channel_kind}" if patterns else path.stem)
+                delivery = "已提交给 FL" if MACOS else "已完成发送"
+                live.record_send_log(f"{delivery} = {path.name}（{done[-1]}）")
+                if target and not MACOS:
                     target.sent(channels, patterns)
-                done.append(f"{patterns} 个 Pattern + {channels} 个音源" if patterns else path.stem)
-                self.root.update()
-                self.root.after(700)              # FL takes the files one at a time
         except (FLPError, OSError, live.LiveError) as exc:
+            uncertain = isinstance(exc, live.DeliveryUnconfirmed)
+            label = "发送结果待确认" if uncertain else "没有发送"
+            if uncertain:
+                live.mark_unsure(target.pid if target else None)
+            detail = str(exc).replace("\n", " / ")
+            if done:
+                detail = f"已发送 {'、'.join(done)} / {current_file} {label} / {detail}"
+                label = "部分已发送"
+            live.record_send_log(f"发送结果 = {label} / {detail}")
             self.flash.clear()
-            self.flash_cards(keys, BAD, "没有发送")
-            self.say("\n".join(([f"已发送：{'、'.join(done)}"] if done else []) + [f"没有发送：{exc}"]), "bad")
+            self.flash_cards(keys, BAD, label)
+            self.say(f"{label}：{detail}" if done else f"{label}：{exc}", "bad")
             return
-        shown = False
+        except Exception as exc:
+            live.record_send_log(f"发送中断 = {type(exc).__name__} / {exc}")
+            raise
+        if MACOS:
+            self.flash.clear()
+            self.flash_cards(keys, ACCENT, "已提交给 FL")
+            position = f"请在 FL 选择 Pattern #{first_pattern} 核对。" if with_pattern else "请在 FL 核对通道。"
+            live.record_send_log(f"发送结果 = 已提交给 FL\n{position}")
+            self.say(f"已提交给 FL。{position}", "busy")
+            return
         if with_pattern:
             # FL stays on whatever pattern it was showing, where the new instrument's row is empty.
             # Once it has finished loading, switch it to the new pattern so the notes are in view.
-            self.say("FL 正在加载音源…", "busy")
-            shown = self.show_in_fl(first_pattern)
-        self.flash.clear()
-        self.flash_cards(keys, GOOD, "已发送 ✓")
-        text = "已发送到 FL：" + "、".join(done)
-        if with_pattern:
+            shown = self.show_in_fl(first_pattern, target)
             count = sum(1 for k in keys if k.startswith("p"))
             numbers = f"#{first_pattern}" if count == 1 else f"#{first_pattern}–#{first_pattern + count - 1}"
-            where = f"音源是通道机架最下面新出现的通道（第 {first_channel + 1} 个起）。"
-            if shown:
-                text += f"\nFL 已切到新的 Pattern #{first_pattern}，音符就在通道机架里新音源那一行。" + where
-                if count > 1:
-                    text += f"这次的 Pattern 是 {numbers}。"
-            else:
-                text += (f"\n音符在新的 Pattern {numbers} 里。FL 没有自动切过去：请在 FL 顶部的 Pattern 选择器里"
-                         f"选 #{first_pattern}，否则新音源那一行看起来是空的。" + where)
+            live.record_send_log(f"导入位置 = Pattern {numbers}（第 {first_channel + 1} 个通道起）")
+            switch = "已请求切换" if shown else "请在 FL 的 Pattern 选择器中手动选择"
+            live.record_send_log(f"Pattern #{first_pattern} = {switch}")
         if running > 1:
-            text += "\n现在开着多个 FL：由哪一个接收是 FL 决定的。"
-        self.say(text, "ok")
+            live.record_send_log("同时开着多个 FL 窗口，接收窗口由 FL 决定。")
+        self.flash.clear()
+        self.flash_cards(keys, GOOD, "导入成功 ✓")
+        live.record_send_log("发送结果 = 导入成功")
+        self.say("导入成功", "ok")
 
-    def show_in_fl(self, number: int) -> bool:
-        """After FL has loaded what was sent, make it display that pattern. False if it could not."""
-        limit = time.time() + 120
-        while live.pending() and time.time() < limit:        # plugins can take a while to load
-            self.root.update()
-            time.sleep(0.05)
-        if live.pending():
-            return False
-        wins = live.fl_windows()
-        told = False
-        limit = time.time() + 60
-        while wins and live.fl_blocked(wins[0][0]) and time.time() < limit:
-            if not told:                                     # e.g. a plugin's own notice
-                told = True
-                self.say("FL 里弹出了提示框（多半是插件自己的提示）。到 FL 里点掉它，这边会接着切到新 Pattern。", "bad")
-            self.root.update()
-            time.sleep(0.1)
-        time.sleep(0.3)
-        return live.show_pattern(number)
+    def show_in_fl(self, number: int, target: live.Target) -> bool:
+        """Request the selection in the same FL window after the handoff."""
+        return live.show_pattern(number, target, on_wait=self.pump_send)
 
     def reveal(self, event=None) -> None:
         if not self.source:
@@ -1147,11 +1332,13 @@ class App:
             self.say(str(exc))
             return
         self.say(f"文件在：{path}")
-        if sys.platform == "win32":
+        if MACOS:
+            macos.reveal(path)
+        elif sys.platform == "win32":
             subprocess.Popen(["explorer", "/select,", str(path)])
 
     def merge(self) -> None:
-        if not self.source:
+        if self.sending or not self.source:
             return
         keys = self.chosen()
         if not keys:
@@ -1163,12 +1350,14 @@ class App:
 
     def merge_into(self, target: str, keys: list[str]) -> None:
         try:
-            out, report = self.source.merge_into(target, keys)
+            out, report = self.source.merge_into(target, keys, midi_only=self.midi_only.get())
         except (FLPError, OSError) as exc:
             self.say(f"没有写入任何文件。\n{exc}")
             return
         self.say(f"已生成：{out}\n" + "；".join(report.lines()))
-        if sys.platform == "win32":
+        if MACOS:
+            macos.reveal(out)
+        elif sys.platform == "win32":
             subprocess.Popen(["explorer", "/select,", str(out)])
 
 
@@ -1199,7 +1388,7 @@ def log_error(text: str) -> str:
 
 
 def main(initial: str | None = None) -> int:
-    root = TkinterDnD.Tk() if HAVE_DND else tk.Tk()
+    root = create_root()
     icon = resource("icon.ico")
     if icon and sys.platform == "win32":
         try:
@@ -1222,3 +1411,18 @@ def main(initial: str | None = None) -> int:
     root.mainloop()
     app.player.stop()
     return 0
+
+
+def create_root() -> tk.Tk:
+    if not HAVE_DND:
+        return tk.Tk()
+
+    class Root(tk.Tk, TkinterDnD.DnDWrapper):
+        pass
+
+    root = Root()
+    try:
+        root.TkdndVersion = TkinterDnD.require(root)
+    except RuntimeError as exc:
+        log_error(str(exc))
+    return root

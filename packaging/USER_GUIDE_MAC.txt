@@ -1,0 +1,33 @@
+FL Transfer · macOS 使用说明
+
+安装
+
+在「关于本机」查看处理器。Apple 芯片选择 arm64 包，Intel 处理器选择 x86_64 包。
+系统需要 macOS 14 Sonoma 或更新版。用 Mac 的归档实用工具解压 ZIP，将 FL Transfer.app 拖到「应用程序」后打开。包内自带 Python 和拖放组件。
+
+这是本地签名的试用包，尚未通过 Apple 公证。首次打开遇到 Gatekeeper 提示时，可以在「系统设置 → 隐私与安全性」选择「仍要打开」。
+
+迁移工程
+
+1. 将保存过的 .flp 拖到 FL Transfer 窗口，或者点「浏览」。选中采样、乐器或 Pattern。按住 Command 可逐项多选，按住 Shift 可选择一段，Command+A 全选卡片。
+2. 点「合并到工程文件…」并选择目标 .flp。工具在同一文件夹生成一份带 (transfer) 的新工程，在 Finder 中显示它。来源和目标文件均按原样保留。
+3. 要只搬 Pattern 的音符，选中「Pattern 仅导入 MIDI」。每个有音符的原通道会对应一个空 Sampler，共用音源的 Pattern 会共用同一个 Sampler。
+
+迁移 Layer 时，选中使用它的 Pattern，并关闭「Pattern 仅导入 MIDI」。Layer 和子通道会一起导入，保留链接以及各自的音符。本批 Pattern 共用的子通道只创建一次。
+
+试听与拖放
+
+点 WAV 波形可以从点击处试听。点播放按钮或按空格播放和停止。使用 Mac 当前的默认音频输出，其他音频格式由系统解码。
+采样和乐器卡片可以拖成通道预设，建议放到 FL Studio 的通道机架空白处。打开「采样拖出为音频文件」可拖出原始采样。
+跨系统移动工程时，把采样和来源工程放在一起，尽量保留采样原来的子目录。插件通道需要在 Mac 上安装 FL 能识别的相同插件及格式。
+
+发送到 FL Studio
+
+在 FL Studio 打开目标工程并只保留这一个 FL 实例，然后在 FL Transfer 点「发送到 FL」。拖入 Pattern 会使用同一流程。
+第一次发送 Pattern 时，在「系统设置 → 隐私与安全性 → 辅助功能」允许 FL Transfer。只保留目标 FL 实例，先把工程保存成 .flp 或 FL 的 ZIP 工程包。工具尝试发出 Command+S，再读取保存后的通道数。如果出现手动确认窗口，请先在 FL 保存，再按提示选择同一份目标工程。
+「已提交给 FL」表示 macOS 已将预设交给 FL Studio，加载结果和 Pattern 编号请在 FL 内核对。需要诊断时可点「复制本次日志」。也可以用「合并到工程文件…」迁移。
+
+设置和日志
+
+设置和最近打开的来源工程记录在 ~/Library/Application Support/FLTransfer/settings.json。
+「复制本次日志」包含发送过程和工程路径。启动错误记录在系统临时目录下的 FLTransfer/error.log。

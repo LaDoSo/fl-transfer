@@ -1,12 +1,18 @@
 # FL Transfer
 
-在 FL Studio 工程之间复制采样通道、插件通道和 Pattern。在 FL Studio 25.2.5 上实测通过，文件格式笔记见 [docs/FORMAT.md](docs/FORMAT.md)。
+在 FL Studio 工程之间复制采样通道、插件通道和 Pattern。Windows 版已在 FL Studio 25.2.5 上实测。文件格式笔记见 [docs/FORMAT.md](docs/FORMAT.md)。
 
-**下载**：安装版和免安装版（中文、英文）都在 [Releases](https://github.com/LaDoSo/fl-transfer/releases)，不需要安装 Python。使用方法见 [packaging/USER_GUIDE.txt](packaging/USER_GUIDE.txt)。
+**下载** [最新版](https://github.com/LaDoSo/fl-transfer/releases/latest)包含 Windows 安装版、免安装版和 macOS 两种架构的应用。包内自带 Python。Windows 用法见 [使用说明](packaging/USER_GUIDE.txt)。
 
-**English**: the English edition lives on the [`en` branch](https://github.com/LaDoSo/fl-transfer/tree/en); English builds are on the Releases page.
+**English**: the English edition lives on the [en branch](https://github.com/LaDoSo/fl-transfer/tree/en). English builds are available on the [Releases page](https://github.com/LaDoSo/fl-transfer/releases).
 
 工具只读来源工程，从不改写已有的 `.flp`。
+
+## macOS
+
+安装包面向 macOS 14 及以上。Apple 芯片使用 `FL-Transfer-1.3.8-macos-arm64.zip`，Intel 使用 `FL-Transfer-1.3.8-macos-x86_64.zip`。解压后将 `FL Transfer.app` 拖到「应用程序」。有关 Finder 拖放、试听、Layer 随 Pattern 导入和辅助功能权限，见 [macOS 使用说明](packaging/USER_GUIDE_MAC.txt)。
+
+可在 Windows 或 Mac 上重新打包。使用 Python 3.13 和 Zig 0.15.2，运行 `python packaging/build_macos.py`。脚本下载对应架构的 Python 运行时并校验 SHA-256。`--arch` 可单独构建一种架构，`--rcodesign` 可指定用于应用临时签名的 `rcodesign` 路径。
 
 ## 窗口
 
@@ -19,7 +25,7 @@
 - **Pattern**：标题栏加音符缩略图，颜色取工程里 Pattern 的颜色。
 - **采样**：标题栏加波形，颜色取通道颜色，右上角是时长。波形只支持 WAV；mp3、m4a、ogg、flac 会显示成一条线并注明没有预览，照样可以传。
 - **乐器通道**：插件通道和空采样器，只有标题和插件名。
-- 灰掉的卡片不能传（Layer、自动化通道、没有音符的 Pattern）。
+- Layer 通道随使用它的 Pattern 一起传。自动化通道和没有音符的 Pattern 显示为灰色。
 
 工程是从别的电脑拷来的、采样路径已经失效时，工具会在工程所在文件夹（含子文件夹）里按文件名找采样。找到了就能显示波形，发送出去的通道也会指向找到的文件。
 
@@ -47,7 +53,7 @@
 
 ## 传到另一个工程
 
-FL Studio 可以安装在任意盘。发送和拖入 Pattern 时会优先定位打开目标工程的 FL，然后尝试已记住的位置、Windows 安装记录和默认安装目录。如果窗口提示选择 FL 程序，到安装文件夹选一次 `FL64.exe` 或 `FL.exe` 即可。
+FL Studio 可以安装在任意盘。发送和拖入 Pattern 时会优先定位打开目标工程的 FL，然后尝试已记住的位置、Windows 安装记录和默认安装目录。如果窗口提示选择 FL 程序，到安装文件夹选择你使用的 FL 启动程序。
 
 三种方式，选中卡片后使用：
 
@@ -67,18 +73,29 @@ FL Studio 可以安装在任意盘。发送和拖入 Pattern 时会优先定位�
 
 一次选中多个 Pattern 再发送，它们共用的音源只加载一次。分几次发送，每次都会再加载一份音源。
 
-### Pattern 带音源发送的前提
+关闭「Pattern 仅导入 MIDI」时，Layer 和它的子通道随 Pattern 一起发送，保留各自的音符及关联。子通道同时有独立音符时，同一批只新增一次该通道。
 
-FL 不提供“当前工程有几个通道”的查询，而音符必须写明自己落在第几个通道上。唯一可靠的办法是让 FL 把工程保存一次，再从文件里读。所以窗口里**每次发送或拖入 Pattern 之前，工具都会先在 FL 里按一次 Ctrl+S**，等文件写完再编号、发送：
+### Pattern 仅导入 MIDI
+
+在来源工程信息右侧打开「Pattern 仅导入 MIDI」，再发送、拖入或合并 Pattern。每个写了音符的原通道会对应一个同名空 Sampler，保留通道颜色以及音符的音高、位置、长度和力度等属性。同一批 Pattern 共用的原通道只创建一个 Sampler。
+
+空 Sampler 里只有音符，填入采样或换成自己的乐器后即可发声。多选 Pattern 时，本次只导入选中 Pattern 的音符和所需空 Sampler。
+
+### Pattern 发送前的保存
+
+发送或拖入 Pattern 时，FL Studio 只保留目标工程所在的窗口。来源工程可以从 FL Transfer 直接读取。工具先让 FL 保存目标工程，再从保存后的文件读取通道数，把音符放到正确的新通道上。
 
 - 第一次会弹出询问。“是”＝保存并发送，以后不再问；“否”＝只这一次；“取消”＝不保存也不发送。窗口下方的开关“发 Pattern 前自动保存 FL 工程”就是这个选择，随时可改；关着时每次都会问。
 - 不保存就不发送。早先的版本允许按“上次保存的通道数 + 工具自己发过的数量”来估算，只要在 FL 里删过或加过一个通道，音符就指向错误的通道，在 FL 里看到的就是“音源来了，没有 MIDI”。这条路已经从窗口里去掉了。
-- 目标工程要保存过。没保存过的新工程先在 FL 里 Ctrl+S 一次，起个名字。
+- 目标工程要保存过，可以是 `.flp` 或 FL 导出的 ZIP 工程包。ZIP 内应有一份 `.flp`。新工程可在 FL 里按 Ctrl+S 命名保存。
 - FL 每次保存会照常在工程的 `Backup` 文件夹里留一份 `overwritten` 备份。FL 的备份文件夹最多留 100 个文件，满了会删最旧的；发得很频繁时，较早的备份会被挤掉。
-- 保存时 FL 如果弹出提示框，工具会在状态栏提醒并等你到 FL 里回答，最多等 3 分钟，保存完成后继续发送。最常见的是 `Invalid data`（There are invalid notes in this project…）：工程里留着指向不存在通道的音符，也就是早先版本没对上通道的那些，点“是”让 FL 删掉它们即可。
-- 工具从 FL 标题栏读工程文件名，再到最近打开的工程里找这个文件。找不到时会弹出文件选择框，让你指一次这个文件在哪。
+- 保存时如果 FL 弹出提示框，请到 FL 查看并处理提示。工具最多等 3 分钟，保存完成后继续发送。
+- 工具会在最近打开的工程里匹配 FL 当前工程的文件名。找不到文件或发现多份同名文件时，会请你按文件夹选择 FL 当前打开的那份。
+- 发送时，工具会尝试把目标 FL 窗口切到前台并按 Ctrl+S。等待保存时，状态栏显示所选工程的完整路径。若工具未检测到文件更新，请在 FL 点「文件 → 保存」，再回到工具点「已保存，继续导入」，选择刚保存的文件。
+- 保存后仍读不了目标工程时，可以在 FL 使用「文件 → 另存为」保存到新的 `.flp` 后重试。
+- 主窗口右下角和自动保存失败的提示框都能点「复制本次日志」。日志包含来源和目标路径、Ctrl+S 提交结果、文件修改时间以及发送结果，并保存在 `%TEMP%\FLTransfer\save.log`。
 
-发完 Pattern 后，工具等 FL 把音源加载完，再让 FL **切到新建的那个 Pattern**（相当于在数字小键盘上按对应的键）。这样通道机架里新音源那一行直接就是它的音符。不切的话 FL 停在原来的 Pattern 上，新音源那一行是空的，看起来像“没有 MIDI”。状态栏会写明切到了第几号；如果 FL 当时弹着提示框没能切过去，状态栏会写明要手动选第几号。
+发完 Pattern 后，状态栏显示「导入成功」，工具会请求 FL 选中新建的 Pattern。通过「复制本次日志」可以查看编号，必要时在 FL 手动选择。
 
 一个 Pattern 用到几个音源，就带过去几个音源，音符分别落在各自的音源上。一次选中多个 Pattern 时，共用的音源只加载一次，FL 切到其中第一个。
 
@@ -90,13 +107,13 @@ FL 不提供“当前工程有几个通道”的查询，而音符必须写明�
 
 “采样拖出为音频文件”打开时，拖出采样卡片得到的是原始音频文件（和从资源管理器拖采样进 FL 一样）；关闭时是带全部通道设置的预设。这个开关只影响采样卡片的拖拽。
 
-同时开着两个 FL 时，“发送到 FL”由 FL 自己决定哪个窗口接收。
+只发采样或乐器时，开着多个窗口会由 FL 决定哪个窗口接收。
 
 ### 窗口里的反馈
 
 - 按住卡片：整张卡片变亮，带白色边框。选中：橙色标题栏、橙色边框、右下角一个勾。
 - 拖 Pattern 卡片：一个小标签跟着鼠标，写着拖的是什么、带几个音源。鼠标到了 FL 窗口上标签变橙色，写“松开：加进这个 FL 工程”。
-- 发送：卡片先显示“发送中…”，成功后变绿并显示“已发送 ✓”，失败变红并显示“没有发送”，状态栏同时用绿色或红色写明结果。
+- 发送时卡片显示「发送中…」。成功后变绿，状态栏显示「导入成功」。遇到问题时，状态栏会显示原因。
 
 ## 打包给别人用
 
@@ -147,7 +164,7 @@ python -m fltransfer check "某个文件夹"          # 批量回读校验，只
 python tests/test_transfer.py                   # 单元测试，tests/ 下共 6 个文件
 ```
 
-## 环境
+## Windows 源码运行环境
 
 - Windows，Python 3.10 以上（带 tkinter）。
 - 拖拽功能用到 `tkinterdnd2`，已装在本目录的 `vendor/` 里。换电脑时重装：`python -m pip install --target vendor tkinterdnd2`。没有它窗口照样能用，只是不能拖出。
@@ -155,7 +172,7 @@ python tests/test_transfer.py                   # 单元测试，tests/ 下共 6
 
 ## 不支持的内容
 
-混音台效果器和路由、自动化片段、播放列表编排、Layer 通道、Pattern 里的事件自动化。
+混音台效果器和路由、自动化片段、播放列表编排、Pattern 里的事件自动化。
 
 ## 许可证
 

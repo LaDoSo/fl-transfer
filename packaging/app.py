@@ -7,12 +7,20 @@ import json
 import os
 import sys
 import traceback
+from pathlib import Path
+
+
+if sys.platform == "darwin":
+    source_dir = Path(__file__).resolve().parents[1] / "src"
+    if (source_dir / "fltransfer").is_dir():
+        sys.path.insert(0, str(source_dir))
 
 
 def selftest(report: str, project: str | None) -> int:
     from fltransfer import __version__, gui, live
+    icon = "icon.png" if sys.platform == "darwin" else "icon.ico"
     info = {"version": __version__, "frozen": bool(getattr(sys, "frozen", False)), "python": sys.version.split()[0],
-            "drag_and_drop": gui.HAVE_DND, "icon": gui.resource("icon.ico"), "fl": live.find_fl(),
+            "icon": gui.resource(icon), "fl": live.find_fl(),
             "fl_windows": [w[2] for w in live.fl_windows()]}
     try:                                            # the sound output, with a moment of silence: nothing is heard
         import time
@@ -26,9 +34,10 @@ def selftest(report: str, project: str | None) -> int:
     except Exception as exc:  # noqa: BLE001 - a machine without a sound card still gets the rest checked
         info["audition"] = f"failed: {exc}"
     try:
-        root = gui.TkinterDnD.Tk() if gui.HAVE_DND else gui.tk.Tk()
+        root = gui.create_root()
         info["tk"] = root.tk.call("info", "patchlevel")
-        if gui.HAVE_DND:
+        info["drag_and_drop"] = bool(getattr(root, "TkdndVersion", None))
+        if info["drag_and_drop"]:
             info["tkdnd"] = root.tk.call("package", "require", "tkdnd")
         app = gui.App(root, project)
         root.update()
